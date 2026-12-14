@@ -124,3 +124,84 @@ test('solitude, boxy and area-marker violations', () => {
   }
   assert.deepEqual([...findViolations(ineq, ps6).cells].sort(), [1, 2, 3], 'the left side of the sign is not larger');
 });
+
+test('compass violations, solitude compass counting, multiple edge markers and intersected shape banks', () => {
+  // Compass: cell 1 (row 0, col 1) wants right=1, left=0
+  const comp: Puzzle = {
+    width: 3,
+    height: 1,
+    clues: [{ type: 'compass', cell: 1, up: -1, down: -1, left: 0, right: 1 }, { type: 'solitude' }],
+  };
+  // Painting cell 0 into cell 1 breaks left=0 immediately
+  const ps = new PlayerState(comp);
+  const id = ps.newRegion(1);
+  ps.extend(0, id);
+  assert.deepEqual([...findViolations(comp, ps).cells].sort(), [0, 1]);
+  // Enclosing [1, 2] satisfies both compass and solitude (compass counts as 1 symbol)
+  const ps2 = new PlayerState(comp);
+  enclose(ps2, [1, 2]);
+  const r1 = ps2.newRegion(1);
+  ps2.extend(2, r1);
+  // Cell 0 alone has no symbol → flagged; cells [1, 2] are valid → not flagged
+  assert.deepEqual([...findViolations(comp, ps2).cells].sort(), [0]);
+
+  // Two markers on the same edge: inequality satisfied, but delta violated (same shape)
+  const dual: Puzzle = {
+    width: 4,
+    height: 1,
+    clues: [
+      { type: 'difference', edge: { a: 1, b: 2 }, value: 0 },
+      { type: 'delta', edge: { a: 1, b: 2 } },
+    ],
+  };
+  const ps3 = new PlayerState(dual);
+  for (const cells of [[0, 1], [2, 3]]) {
+    enclose(ps3, cells);
+    const r = ps3.newRegion(cells[0]);
+    for (const c of cells.slice(1)) ps3.extend(c, r);
+  }
+  assert.deepEqual([...findViolations(dual, ps3).cells].sort(), [0, 1, 2, 3]);
+
+  // Intersected shape banks: only I2 is in both banks
+  const multiBank: Puzzle = {
+    width: 3,
+    height: 2,
+    clues: [
+      { type: 'shapeBank', shapes: [shapeFromName('I2'), shapeFromName('I3')] },
+      { type: 'shapeBank', shapes: [shapeFromName('I2'), shapeFromName('L3')] },
+    ],
+  };
+  const ps4 = new PlayerState(multiBank);
+  enclose(ps4, [0, 1, 2]); // I3 is not in the intersection → definite region flagged
+  const r3 = ps4.newRegion(0);
+  ps4.extend(1, r3);
+  ps4.extend(2, r3);
+  assert.deepEqual([...findViolations(multiBank, ps4).cells].sort(), [0, 1, 2]);
+});
+
+test('shape bank: adjacent differently-painted valid regions inside a walled strip are not flagged', () => {
+  // Mirrors a 1×4 walled column inside a puzzle with bank {I2, L4, O4}:
+  // two stacked 2-cell dominoes painted in different colours with no wall between them are valid.
+  const puzzle: Puzzle = {
+    width: 3,
+    height: 4,
+    clues: [{ type: 'shapeBank', shapes: [shapeFromName('I2'), shapeFromName('L4'), shapeFromName('O4')] }],
+  };
+  const ps = new PlayerState(puzzle);
+  const col = [1, 4, 7, 10];
+  enclose(ps, col);
+  // Before painting, 1×4 walled strip can still split into two I2 dominoes (4 >= 2 * bankMin=4) → not flagged
+  assert.equal(findViolations(puzzle, ps).cells.size, 0);
+  // Paint top two cells as one domino and bottom two cells as a different region (no border drawn between 4 and 7)
+  const top = ps.newRegion(1);
+  ps.extend(4, top);
+  const bot = ps.newRegion(7);
+  ps.extend(10, bot);
+  assert.equal(findViolations(puzzle, ps).cells.size, 0);
+  // Painting all four cells as a single I4 region IS a violation
+  const psBad = new PlayerState(puzzle);
+  enclose(psBad, col);
+  const whole = psBad.newRegion(1);
+  for (const c of [4, 7, 10]) psBad.extend(c, whole);
+  assert.deepEqual([...findViolations(puzzle, psBad).cells].sort((a, b) => a - b), col);
+});

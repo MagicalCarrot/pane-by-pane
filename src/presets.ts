@@ -27,10 +27,62 @@ const requiredString = (v: unknown, field: string): string => {
   return v.trim();
 };
 
+const SHAPE_KEY_RE = /^\d+,\d+(?:;\d+,\d+)*$/;
+const validShapeKey = (v: unknown): v is string => typeof v === 'string' && SHAPE_KEY_RE.test(v);
+
+function validateClue(c: Record<string, unknown>, cellCount: number): boolean {
+  switch (c.type) {
+    case 'areaNumber':
+      return integer(c.cell) && integer(c.value) && c.value >= 1;
+    case 'range': {
+      const hasMin = c.min !== undefined;
+      const hasMax = c.max !== undefined;
+      if (!hasMin && !hasMax) return false;
+      if (hasMin && (!integer(c.min) || c.min < 1)) return false;
+      if (hasMax && (!integer(c.max) || c.max < 1)) return false;
+      if (hasMin && hasMax && (c.min as number) > (c.max as number)) return false;
+      return true;
+    }
+    case 'shapeBank':
+      return Array.isArray(c.shapes) && c.shapes.length > 0 && c.shapes.every(validShapeKey);
+    case 'polyomino':
+      return integer(c.cell) && validShapeKey(c.shape);
+    case 'rose':
+      return integer(c.symbolCount) && c.symbolCount >= 1 && c.symbolCount <= 6 &&
+        Array.isArray(c.symbols) && c.symbols.every((s) =>
+          record(s) && integer(s.cell) && integer(s.symbol) && s.symbol >= 0 && s.symbol < (c.symbolCount as number));
+    case 'gemini':
+    case 'delta':
+      return record(c.edge) && integer(c.edge.a) && integer(c.edge.b);
+    case 'inequality':
+      return record(c.edge) && integer(c.edge.a) && integer(c.edge.b) && (c.larger === 'a' || c.larger === 'b');
+    case 'difference':
+      return record(c.edge) && integer(c.edge.a) && integer(c.edge.b) && integer(c.value) && c.value >= 0;
+    case 'palisade':
+    case 'fenceShape':
+      return integer(c.cell) && integer(c.sides) && c.sides >= 0 && c.sides <= 15;
+    case 'compass':
+      return integer(c.cell) &&
+        integer(c.up) && c.up >= -1 && c.up <= cellCount &&
+        integer(c.down) && c.down >= -1 && c.down <= cellCount &&
+        integer(c.left) && c.left >= -1 && c.left <= cellCount &&
+        integer(c.right) && c.right >= -1 && c.right <= cellCount;
+    case 'watchtower':
+      return integer(c.x) && integer(c.y) && integer(c.count) && c.count >= 1 && c.count <= 4;
+    default:
+      return true;
+  }
+}
+
 /** Validates untrusted imported data before handing it to the engine or saving it. */
-export function parsePresetPack(data: unknown, fallbackName = '个人关卡'): PresetPack {
+export function parsePresetPack(
+  data: unknown,
+  fallbackName = '个人关卡',
+  options?: { verifySolutions?: boolean },
+): PresetPack {
+  const verifySolutions = options?.verifySolutions !== false;
   let rows: unknown[];
-  let name = fallbackName;
+  let name = (typeof fallbackName === 'string' ? fallbackName.trim().slice(0, 160) : '') || '个人关卡';
   if (Array.isArray(data)) {
     // Also accept the array written by `node src/cli.ts gen --json out.json`.
     rows = data;
@@ -42,6 +94,7 @@ export function parsePresetPack(data: unknown, fallbackName = '个人关卡'): P
   } else {
     throw new Error('Expected {version:1,name,levels:[...]} or an array of generated puzzles');
   }
+  if (!rows.length) throw new Error('Pack contains no puzzles');
   if (rows.length > 3000) throw new Error('Too many puzzles (max 3000 per pack)');
 
   const ids = new Set<string>();
@@ -56,8 +109,8 @@ export function parsePresetPack(data: unknown, fallbackName = '个人关卡'): P
     }
     const width = p.width;
     const cellCount = p.width * p.height;
-    if (p.clues.length > 600 || p.clues.some((c) => !record(c) || !RULE_KINDS.includes(c.type as never))) {
-      throw new Error(`Level ${i + 1}: unknown clue kind`);
+    if (p.clues.length > 600 || p.clues.some((c) => !record(c) || !RULE_KINDS.includes(c.type as never) || !validateClue(c, cellCount))) {
+      throw new Error(`Level ${i + 1}: unknown or malformed clue`);
     }
     if (p.holes !== undefined && (!Array.isArray(p.holes) ||
         p.holes.some((n) => !integer(n) || n < 0 || n >= cellCount))) {
@@ -76,16 +129,33 @@ export function parsePresetPack(data: unknown, fallbackName = '个人关卡'): P
     if (solution.length !== cellCount || solution.some((n) => !integer(n) || n < -1 || n > 399)) {
       throw new Error(`Level ${id}: invalid solution labels`);
     }
-    const puzzle = p as unknown as Puzzle;
-    try {
-      if (!verify(createEngine(puzzle), Int32Array.from(solution))) {
-        throw new Error('solution does not satisfy board rules');
+    // Canonicalize region labels to dense 0..k-1 in scan order (keeping -1 for holes).
+    const remap = new Map<number, number>();
+    const normalizedSolution = (solution as number[]).map((n) => {
+      if (n < 0) return -1;
+      let next = remap.get(n);
+      if (next === undefined) {
+        next = remap.size;
+        remap.set(n, next);
       }
-    } catch (err) {
-      throw new Error(`Level ${id}: ${err instanceof Error ? err.message : String(err)}`);
+      return next;
+    });
+    const puzzle = p as unknown as Puzzle;
+    if (verifySolutions) {
+      try {
+        if (!verify(createEngine(puzzle), Int32Array.from(normalizedSolution))) {
+          throw new Error('solution does not satisfy board rules');
+        }
+      } catch (err) {
+        throw new Error(`Level ${id}: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
-    const stars = raw.stars === undefined ? 0 : Number(raw.stars);
-    const difficulty = raw.difficulty === undefined ? 0 : Number(raw.difficulty);
+    if ((raw.stars !== undefined && typeof raw.stars !== 'number') ||
+        (raw.difficulty !== undefined && typeof raw.difficulty !== 'number')) {
+      throw new Error(`Level ${id}: invalid difficulty`);
+    }
+    const stars = raw.stars === undefined ? 0 : raw.stars;
+    const difficulty = raw.difficulty === undefined ? 0 : raw.difficulty;
     if (!integer(stars) || stars < 0 ||
         !Number.isFinite(difficulty) || difficulty < 0) {
       throw new Error(`Level ${id}: invalid difficulty`);
@@ -96,7 +166,7 @@ export function parsePresetPack(data: unknown, fallbackName = '个人关卡'): P
       ...(typeof raw.chapter === 'string' && raw.chapter.trim() ? { chapter: raw.chapter.trim().slice(0, 100) } : {}),
       ...(typeof raw.source === 'string' && raw.source.trim() ? { source: raw.source.trim().slice(0, 160) } : {}),
       puzzle,
-      solution: solution as number[],
+      solution: normalizedSolution,
       stars,
       difficulty,
     };

@@ -1,4 +1,5 @@
 import type { Grid } from '../grid.ts';
+import type { ShapeKey } from '../shape.ts';
 import type { Comp, EdgeValue, State } from '../state.ts';
 import type { Labels } from '../types.ts';
 
@@ -33,8 +34,9 @@ export interface Rule {
   /**
    * Would a region consisting of exactly `cells` (a candidate final region for
    * component `base`) break this rule? A cell c is inside iff inside[c] === stamp.
+   * `key` is the canonical shape key of `cells` when already known by the caller.
    */
-  placementConflict?(state: State, base: Comp, cells: readonly number[], inside: Int32Array, stamp: number): boolean;
+  placementConflict?(state: State, base: Comp, cells: readonly number[], inside: Int32Array, stamp: number, key?: ShapeKey): boolean;
 
   /** Final check of a complete partition. */
   check(grid: Grid, labels: Labels, regions: number[][]): boolean;

@@ -51,18 +51,26 @@ const HUE_FAMILY = [0, 1, 2, 3, 4, 2, 1, 3, 0, 1];
 
 /**
  * Hues not in `used` (hues of regions sharing an edge). Preferred, in order:
- * a family used by no neighbour, not even a diagonal one (`corner`); a family
- * used by no edge neighbour; any hue no edge neighbour has.
+ *   1. a family used by no edge or diagonal neighbour
+ *   2. a family used by no edge neighbour, and not an exact diagonal hue
+ *   3. a family used by no edge neighbour
+ *   4. neither an exact edge hue nor an exact diagonal hue
+ *   5. any hue no edge neighbour has
  */
 export function huePool(used: Set<number>, corner: Set<number> = new Set()): number[] {
   const all = HUES.map((_, i) => i);
   const families = (hs: Iterable<number>) => new Set([...hs].map((h) => HUE_FAMILY[h]));
   const edgeFam = families(used);
   const bothFam = families([...used, ...corner]);
-  const farthest = all.filter((i) => !bothFam.has(HUE_FAMILY[i]));
-  if (farthest.length) return farthest;
-  const far = all.filter((i) => !edgeFam.has(HUE_FAMILY[i]));
-  return far.length ? far : all.filter((i) => !used.has(i));
+  const tier1 = all.filter((i) => !bothFam.has(HUE_FAMILY[i]));
+  if (tier1.length) return tier1;
+  const tier2 = all.filter((i) => !edgeFam.has(HUE_FAMILY[i]) && !corner.has(i));
+  if (tier2.length) return tier2;
+  const tier3 = all.filter((i) => !edgeFam.has(HUE_FAMILY[i]));
+  if (tier3.length) return tier3;
+  const tier4 = all.filter((i) => !used.has(i) && !corner.has(i));
+  if (tier4.length) return tier4;
+  return all.filter((i) => !used.has(i));
 }
 
 /** A hue from the pool, keeping `prefer` when it qualifies. */
@@ -87,6 +95,8 @@ export class PlayerState {
   private nextId = 1;
   private history: Snapshot[] = [];
   private future: Snapshot[] = [];
+  /** Monotonic counter bumped on every history/state transition so UI gestures can detect stale state. */
+  revision = 0;
 
   constructor(puzzle: Puzzle) {
     this.grid = makeGrid(puzzle.width, puzzle.height, puzzle.holes ?? []);
@@ -126,6 +136,7 @@ export class PlayerState {
     this.future = checkpoint.future.map(copySnapshot);
     this.nextId = checkpoint.nextId;
     this.clock = checkpoint.clock;
+    this.revision++;
   }
 
   /** Accept a hypothetical sequence as one undoable action. */
@@ -139,6 +150,7 @@ export class PlayerState {
       this.history.push(copySnapshot(checkpoint.state));
       if (this.history.length > 200) this.history.shift();
     }
+    this.revision++;
   }
 
   /** Call before a gesture that changes state. */
@@ -146,6 +158,16 @@ export class PlayerState {
     this.history.push(this.snapshot());
     if (this.history.length > 200) this.history.shift();
     this.future = [];
+    this.revision++;
+  }
+
+  /** Revert the most recent change without pushing a redo entry (used when double-tap replaces an erase). */
+  discardLastChange(): boolean {
+    const s = this.history.pop();
+    if (!s) return false;
+    this.restore(s);
+    this.revision++;
+    return true;
   }
 
   undo(): boolean {
@@ -153,6 +175,7 @@ export class PlayerState {
     if (!s) return false;
     this.future.push(this.snapshot());
     this.restore(s);
+    this.revision++;
     return true;
   }
 
@@ -161,6 +184,7 @@ export class PlayerState {
     if (!s) return false;
     this.history.push(this.snapshot());
     this.restore(s);
+    this.revision++;
     return true;
   }
 
@@ -186,11 +210,29 @@ export class PlayerState {
   // -- paint -----------------------------------------------------------------
 
   /** Start a new paint region at an unpainted cell; returns its id. */
-  newRegion(cell: number): number {
+  newRegion(cell: number, preferredHue?: number): number {
     const id = this.nextId++;
-    this.hue[id] = this.pickHue([cell], id);
+    if (preferredHue !== undefined && preferredHue >= 0 && preferredHue < HUES.length) {
+      this.hue[id] = preferredHue;
+    } else {
+      // If the cell sits inside a bounded unpainted pocket (e.g. already walled),
+      // avoid colours of every painted region bordering that pocket right away.
+      const pocket = this.areaOf(cell).cells;
+      const scope = pocket.length > 1 && pocket.length <= 16 ? pocket : [cell];
+      const { used, corner } = this.neighbourHues(scope, id);
+      const picked = freeHue(used, corner);
+      this.hue[id] = picked !== undefined ? picked : this.pickHue([cell], id);
+    }
     this.setPaint(cell, id);
     return id;
+  }
+
+  /** Change an existing paint region's colour to a specific palette hue. */
+  recolorRegion(id: number, hueIndex: number): boolean {
+    if (id <= 0 || hueIndex < 0 || hueIndex >= HUES.length) return false;
+    if (this.hue[id] === hueIndex) return false;
+    this.hue[id] = hueIndex;
+    return true;
   }
 
   /** True if region `id` touches `cell` across an edge that is neither drawn nor fixed. */
@@ -208,14 +250,14 @@ export class PlayerState {
    * edge. If the cell already belongs to another region, that whole region is
    * absorbed into `id` (dragging the brush over a region recolours it).
    */
-  extend(cell: number, id: number): boolean {
+  extend(cell: number, id: number, preserveHue = false): boolean {
     if (!this.canExtend(cell, id)) return false;
     const old = this.paint[cell];
     if (old) {
       for (const c of this.regionCells(old)) this.setPaint(c, id);
       delete this.hue[old];
     } else this.setPaint(cell, id);
-    this.ensureDistinctHue(id);
+    if (!preserveHue) this.ensureDistinctHue(id);
     return true;
   }
 
@@ -228,8 +270,11 @@ export class PlayerState {
     const cells: number[] = [];
     for (let c = 0; c < this.grid.cells; c++) if (this.paint[c] === id) cells.push(c);
     const { used, corner } = this.neighbourHues(cells, id);
-    const h = freeHue(used, corner, this.hue[id]);
-    if (h !== undefined) this.hue[id] = h;
+    const current = this.hue[id];
+    // Only recolour an existing region when it actually collides across an edge.
+    if (current !== undefined && HUES[current] !== undefined && !used.has(current)) return;
+    const h = freeHue(used, corner, current);
+    this.hue[id] = h !== undefined ? h : this.pickHue(cells, id);
   }
 
   /** Hues of other regions touching `cells` along an edge (`used`) or only at a corner (`corner`). */
@@ -322,7 +367,23 @@ export class PlayerState {
 
   private pickHue(cells: number[], id: number): number {
     const { used, corner } = this.neighbourHues(cells, id);
-    return freeHue(used, corner) ?? Math.floor(Math.random() * HUES.length);
+    const chosen = freeHue(used, corner);
+    if (chosen !== undefined) return chosen;
+    // All palette hues touch this region: pick one with the fewest adjacent contacts.
+    const counts = new Int32Array(HUES.length);
+    const g = this.grid;
+    for (const c of cells) {
+      for (const n of g.adj[c]) {
+        const p = this.paint[n];
+        if (p && p !== id) {
+          const h = this.hue[p];
+          if (h !== undefined && h >= 0 && h < HUES.length) counts[h]++;
+        }
+      }
+    }
+    let best = 0;
+    for (let i = 1; i < HUES.length; i++) if (counts[i] < counts[best]) best = i;
+    return best;
   }
 
   /**
@@ -400,9 +461,27 @@ export class PlayerState {
         }
       }
       const preferred = this.hue[id];
-      finishedHue[id] = preferred !== undefined && HUES[preferred] !== undefined && !used.has(preferred)
-        ? preferred
-        : freeHue(used, corner) ?? 0;
+      if (preferred !== undefined && HUES[preferred] !== undefined && !used.has(preferred)) {
+        finishedHue[id] = preferred;
+      } else {
+        const chosen = freeHue(used, corner);
+        if (chosen !== undefined) {
+          finishedHue[id] = chosen;
+        } else {
+          // All palette hues are edge-adjacent: pick the hue with fewest contacts.
+          const contactCounts = new Int32Array(HUES.length);
+          for (const c of cells) {
+            for (const n of g.adj[c]) {
+              const other = finishedPaint[n];
+              const oh = other !== id ? finishedHue[other] : undefined;
+              if (oh !== undefined && oh >= 0 && oh < HUES.length) contactCounts[oh]++;
+            }
+          }
+          let best = 0;
+          for (let i = 1; i < HUES.length; i++) if (contactCounts[i] < contactCounts[best]) best = i;
+          finishedHue[id] = best;
+        }
+      }
     }
 
     let changed = false;
@@ -570,14 +649,40 @@ export class PlayerState {
 
   deserialize(text: string): boolean {
     try {
-      const d = JSON.parse(text) as { paint: number[]; edge: number[]; hue: (number | null)[] };
+      const d = JSON.parse(text) as { paint?: unknown; edge?: unknown; hue?: unknown };
+      if (!d || !Array.isArray(d.paint) || !Array.isArray(d.edge) || !Array.isArray(d.hue)) return false;
       if (d.paint.length !== this.grid.cells || d.edge.length !== this.grid.edges) return false;
-      this.paint = Int32Array.from(d.paint);
-      this.edge = Uint8Array.from(d.edge);
-      this.hue = d.hue.map((h) => (h === null ? undefined : h)) as number[];
-      this.nextId = Math.max(1, ...d.paint) + 1;
+      const idMap = new Map<number, number>();
+      let nextDense = 1;
+      const paint = new Int32Array(this.grid.cells);
+      const hue: number[] = [];
+      for (let c = 0; c < this.grid.cells; c++) {
+        if (!this.grid.active[c]) continue;
+        const raw = d.paint[c];
+        if (!Number.isInteger(raw) || (raw as number) <= 0 || (raw as number) > 0x7fffffff) continue;
+        const rawId = raw as number;
+        let mapped = idMap.get(rawId);
+        if (mapped === undefined) {
+          mapped = nextDense++;
+          idMap.set(rawId, mapped);
+          const rawHue = d.hue[rawId];
+          if (Number.isInteger(rawHue) && (rawHue as number) >= 0 && (rawHue as number) < HUES.length) {
+            hue[mapped] = rawHue as number;
+          }
+        }
+        paint[c] = mapped;
+      }
+      const edge = Uint8Array.from(d.edge.map((v, e) => (!this.fixed[e] && v === WALL ? WALL : NONE)));
+      this.paint = paint;
+      this.edge = edge;
+      this.hue = hue;
+      this.nextId = Math.max(1, nextDense);
+      // Split any painted regions that walls or disconnection broke apart in stored data.
+      for (let id = 1; id < nextDense; id++) this.recompact(id);
+      this.stamp.fill(0);
       this.history = [];
       this.future = [];
+      this.revision++;
       return true;
     } catch {
       return false;

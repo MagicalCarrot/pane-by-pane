@@ -150,6 +150,8 @@ export class LoopyRule implements Rule {
 export class WatchtowerRule implements Rule {
   readonly kind = 'watchtower';
   private towers: { cells: number[]; edges: number[]; count: number }[];
+  /** Per-cell list of towers touching that cell (fast O(1) lookup in mergeConflict). */
+  private towersAtCell: { cells: number[]; edges: number[]; count: number }[][];
 
   constructor(clues: WatchtowerClue[], grid: Grid) {
     this.towers = clues.map((c) => {
@@ -157,6 +159,10 @@ export class WatchtowerRule implements Rule {
       if (!Number.isInteger(c.count) || c.count < 1 || c.count > cells.length) throw new Error(`watchtower at ${c.x},${c.y} cannot see ${c.count} regions`);
       return { cells, edges: vertexEdges(grid, c.x, c.y), count: c.count };
     });
+    this.towersAtCell = Array.from({ length: grid.cells }, () => []);
+    for (const t of this.towers) {
+      for (const c of t.cells) this.towersAtCell[c].push(t);
+    }
   }
 
   init(_state: State, out: Deduction[]): boolean {
@@ -167,23 +173,85 @@ export class WatchtowerRule implements Rule {
     return true;
   }
 
-  private distinct(state: State, t: { cells: number[] }): Set<number> {
-    const ids = new Set<number>();
-    for (const c of t.cells) ids.add(state.compOf[c]);
-    return ids;
+  /** Zero-allocation count of distinct component IDs among 1..4 cells touching a tower. */
+  private distinctCount(compOf: Int32Array, cells: number[]): number {
+    const n = cells.length;
+    if (n === 0) return 0;
+    const a = compOf[cells[0]];
+    if (n === 1) return 1;
+    const b = compOf[cells[1]];
+    if (n === 2) return a === b ? 1 : 2;
+    const c = compOf[cells[2]];
+    let dCount = 1;
+    if (b !== a) dCount++;
+    if (c !== a && c !== b) dCount++;
+    if (n === 3) return dCount;
+    const d = compOf[cells[3]];
+    if (d !== a && d !== b && d !== c) dCount++;
+    return dCount;
+  }
+
+  private towerHasPairAtLimit(compOf: Int32Array, cells: number[], count: number, idA: number, idB: number): boolean {
+    let hasA = false;
+    let hasB = false;
+    for (let i = 0; i < cells.length; i++) {
+      const id = compOf[cells[i]];
+      if (id === idA) hasA = true;
+      else if (id === idB) hasB = true;
+    }
+    if (!hasA || !hasB) return false;
+    return this.distinctCount(compOf, cells) === count;
   }
 
   propagate(state: State): boolean {
-    for (const t of this.towers) if (this.distinct(state, t).size < t.count) return false;
+    const compOf = state.compOf;
+    for (let i = 0; i < this.towers.length; i++) {
+      const t = this.towers[i];
+      if (this.distinctCount(compOf, t.cells) < t.count) return false;
+    }
     return true;
   }
 
   mergeConflict(state: State, A: Comp, B: Comp): boolean {
-    for (const t of this.towers) {
-      const ids = this.distinct(state, t);
-      if (ids.size === t.count && ids.has(A.id) && ids.has(B.id)) return true;
+    const smaller = A.cells.length <= B.cells.length ? A : B;
+    const compOf = state.compOf;
+    const idA = A.id;
+    const idB = B.id;
+    const cells = smaller.cells;
+    for (let ci = 0; ci < cells.length; ci++) {
+      const list = this.towersAtCell[cells[ci]];
+      for (let ti = 0; ti < list.length; ti++) {
+        const t = list[ti];
+        if (this.towerHasPairAtLimit(compOf, t.cells, t.count, idA, idB)) return true;
+      }
     }
     return false;
+  }
+
+  /** Collect component IDs sharing a watchtower with both `idA` and `idB` (used by lookahead). */
+  sharedTowerComps(state: State, idA: number, idB: number, out: number[]): void {
+    const compOf = state.compOf;
+    const compA = state.compById[idA];
+    const compB = state.compById[idB];
+    if (!compA || !compB) return;
+    const smaller = compA.cells.length <= compB.cells.length ? compA : compB;
+    const cells = smaller.cells;
+    for (let ci = 0; ci < cells.length; ci++) {
+      const list = this.towersAtCell[cells[ci]];
+      for (let ti = 0; ti < list.length; ti++) {
+        const t = list[ti];
+        let hasA = false;
+        let hasB = false;
+        for (let k = 0; k < t.cells.length; k++) {
+          const id = compOf[t.cells[k]];
+          if (id === idA) hasA = true;
+          else if (id === idB) hasB = true;
+        }
+        if (hasA && hasB) {
+          for (let k = 0; k < t.cells.length; k++) out.push(compOf[t.cells[k]]);
+        }
+      }
+    }
   }
 
   placementConflict(state: State, _base: Comp, cells: readonly number[], inside: Int32Array, stamp: number): boolean {

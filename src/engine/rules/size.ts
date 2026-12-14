@@ -1,5 +1,5 @@
 import type { Grid } from '../grid.ts';
-import type { Comp, State } from '../state.ts';
+import { WALL, type Comp, type State } from '../state.ts';
 import type { AreaNumberClue, Labels, RangeClue } from '../types.ts';
 import type { Deduction, RegionSizes, Rule } from './rule.ts';
 
@@ -73,13 +73,29 @@ export class SizeSeparationRule implements Rule {
   }
 
   propagate(state: State, _out: Deduction[]): boolean {
-    for (const comp of state.comps.values()) {
+    const g = state.grid;
+    const edge = state.edge;
+    const compOf = state.compOf;
+    const compById = state.compById;
+    const compIds = state.compIds;
+    for (let ci0 = 0; ci0 < compIds.length; ci0++) {
+      const comp = compById[compIds[ci0]]!;
       const exact = comp.lo === comp.hi ? comp.lo : -1;
       if (exact < 0) continue;
-      for (const nb of state.wallNeighbours(comp)) {
-        if (nb.lo === nb.hi && nb.lo === exact) return false;
-        if (nb.lo === exact && !state.narrow(nb, exact + 1, nb.hi)) return false;
-        if (nb.hi === exact && !state.narrow(nb, nb.lo, exact - 1)) return false;
+      const cells = comp.cells;
+      for (let ci = 0; ci < cells.length; ci++) {
+        const c = cells[ci];
+        const es = g.adjEdge[c];
+        const nbs = g.adj[c];
+        for (let i = 0; i < es.length; i++) {
+          if (edge[es[i]] !== WALL) continue;
+          const oid = compOf[nbs[i]];
+          if (oid === comp.id) continue;
+          const nb = compById[oid]!;
+          if (nb.lo === nb.hi && nb.lo === exact) return false;
+          if (nb.lo === exact && !state.narrow(nb, exact + 1, nb.hi)) return false;
+          else if (nb.hi === exact && !state.narrow(nb, nb.lo, exact - 1)) return false;
+        }
       }
     }
     return true;

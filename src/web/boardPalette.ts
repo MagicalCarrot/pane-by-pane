@@ -6,6 +6,7 @@ export interface BoardPalette {
   clearGlass: string;
   lead: string;
   leadHighlight: string;
+  initialWall: string;
   playerWall: string;
   ink: string;
   inkHalo: string;
@@ -21,6 +22,8 @@ export interface BoardPalette {
   counterFill: string;
   counterInk: string;
   palisadeGuide: string;
+  polyFill: string;
+  polyBorder: string;
   paintTint: string;
   paintTintAmount: number;
   paintHighlightCenter: number;
@@ -30,8 +33,9 @@ export interface BoardPalette {
 const classic: BoardPalette = {
   clearGlass: '#e6dfd0',
   lead: '#30262a',
-  leadHighlight: 'rgba(246,209,145,0.33)',
-  playerWall: '#80684d',
+  leadHighlight: 'rgba(246,209,145,0.22)',
+  initialWall: '#111111',
+  playerWall: '#1a1a1a',
   ink: '#201b1a',
   inkHalo: 'rgba(255,255,255,0.55)',
   undecided: 'rgba(30,25,40,0.28)',
@@ -46,6 +50,8 @@ const classic: BoardPalette = {
   counterFill: 'rgba(28,28,33,0.88)',
   counterInk: '#fbf7ef',
   palisadeGuide: 'rgba(23,22,26,0.28)',
+  polyFill: '#9b7b4c',
+  polyBorder: '#2a1e12',
   paintTint: '#17263d',
   paintTintAmount: 0,
   paintHighlightCenter: 0.3,
@@ -56,12 +62,15 @@ const modern: BoardPalette = {
   ...classic,
   clearGlass: '#dfe9f8',
   lead: '#202e46',
-  playerWall: '#52647e',
+  initialWall: '#111111',
+  playerWall: '#1a1a1a',
   ink: '#172b44',
   leadHighlight: 'rgba(255,255,255,0.35)',
   emptySheen: 'rgba(255,255,255,0.64)',
   markerOutline: '#202e46',
   markerInk: '#172b44',
+  polyFill: '#8d7350',
+  polyBorder: '#1f2937',
   undecided: 'rgba(33,49,76,0.3)',
 };
 
@@ -70,8 +79,9 @@ const dark: BoardPalette = {
   // Empty cells are dark glass, not blue-grey paper with a white sheen.
   clearGlass: '#203047',
   lead: '#b6c7df',
-  leadHighlight: 'rgba(255,255,255,0.42)',
-  playerWall: '#f2c47f',
+  leadHighlight: 'rgba(255,255,255,0.45)',
+  initialWall: '#b8cae3',
+  playerWall: '#dce8f8',
   ink: '#f0f5ff',
   inkHalo: 'rgba(10,20,35,0.8)',
   undecided: 'rgba(198,218,247,0.34)',
@@ -85,7 +95,9 @@ const dark: BoardPalette = {
   towerInk: '#f0f5ff',
   counterFill: 'rgba(11,22,37,0.94)',
   counterInk: '#f0f5ff',
-  palisadeGuide: 'rgba(222,236,255,0.35)',
+  palisadeGuide: 'rgba(222,236,255,0.38)',
+  polyFill: '#dfd1b3',
+  polyBorder: '#162032',
   // Keep coloured regions jewel-toned while making all clue ink readable.
   paintTint: '#15243a',
   paintTintAmount: 0.60,

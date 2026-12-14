@@ -28,7 +28,7 @@ function applyTheme(theme: Theme): void {
   document.documentElement.dataset.theme = theme;
   document.documentElement.style.colorScheme = theme === 'dark' ? 'dark' : 'light';
   const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  if (meta) meta.content = theme === 'dark' ? '#101722' : theme === 'modern' ? '#f2f5fb' : '#f7f2ea';
+  if (meta) meta.content = theme === 'dark' ? '#101722' : theme === 'modern' ? '#f2f5fb' : '#402b28';
 }
 
 export function initTheme(): void {

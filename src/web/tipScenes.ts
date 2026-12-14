@@ -56,8 +56,8 @@ export const SCENES: Record<LessonId, LessonScenes> = {
     frame(v('AA.','AA.','...'),v('0,1,R','1,1,R','1,0,D','1,1,D'),[],['1,1']),
   ],
   areaRemainder: [
-    frame(v('....','....'),[],[],['0,0','1,3']),
-    frame(v('....','....'),[],[],['0,0','1,3']),
+    frame(v('....','....'),[],[],['0,0']),
+    frame(v('....','....'),[],[],['0,0','0,1','0,2','0,3','1,0','1,1','1,2','1,3']),
     frame(v('....','....'),[],[],['0,0','1,3'],undefined,true),
   ],
   fenceRotate: [
@@ -82,7 +82,7 @@ export const SCENES: Record<LessonId, LessonScenes> = {
   ],
   boxyBounds: [
     frame(v('A..','...','..A'),[],[],['0,0','2,2']),
-    frame(v('A..','...','..A'),[],[],['0,0','2,2']),
+    frame(v('A..','...','..A'),[],[],['0,1','0,2','1,0','1,1','1,2','2,0','2,1']),
     frame(v('AAA','AAA','AAA'),[],[],['1,1','1,2','2,1']),
   ],
   shapeFilter: [
@@ -96,14 +96,14 @@ export const SCENES: Record<LessonId, LessonScenes> = {
     frame(v('AB','CD'),v('0,0,R','0,0,D','0,1,D','1,0,R'),[],['0,0','1,1'],'4'),
   ],
   compassCount: [
-    frame(v('...','.⊕.','...'),[],[],['1,1']),
-    frame(v('AAA','A⊕A','AAA'),[],[],['0,0','0,2','2,0','2,2']),
-    frame(v('AAA','A⊕A','AAA'),[],[],['0,0','0,2','2,0','2,2']),
+    frame(v('...','.×.','...'),[],[],['1,1']),
+    frame(v('AAA','A×A','AAA'),[],[],['0,1','1,0','1,2','2,1']),
+    frame(v('AAA','A×A','AAA'),[],[],['0,0','0,2','2,0','2,2']),
   ],
   roseSeparate: [
-    frame(v('●●.','...'),[],[],['0,0','0,1']),
-    frame(v('●●.','...'),[],[],['0,0','0,1']),
-    frame(v('●●.','...'),v('0,0,R'),[],['0,0','0,1']),
+    frame(v('○○.','...'),[],[],['0,0']),
+    frame(v('○○.','...'),[],[],['0,0','0,1']),
+    frame(v('○○.','...'),v('0,0,R'),[],['0,0','0,1']),
   ],
   sizeChain: [
     frame(v('ABC'),v('0,0,R','0,1,R'),[],['0,0','0,1','0,2']),
@@ -127,8 +127,12 @@ export function validateScenes(): boolean {
   return Object.values(SCENES).every((scenes) => scenes.length === 3 && scenes.every((scene) => {
     const rows = scene.grid;
     if (!rows.length || !rows[0].length || rows.some(row => row.length !== rows[0].length)) return false;
-    const cells = (scene.focus || []).map(x => x.split(',').map(Number));
-    if (cells.some(([r,c]) => r < 0 || c < 0 || r >= rows.length || c >= rows[0].length)) return false;
+    for (const f of scene.focus || []) {
+      const match = /^(\d+),(\d+)$/.exec(f);
+      if (!match) return false;
+      const r = Number(match[1]), c = Number(match[2]);
+      if (r < 0 || c < 0 || r >= rows.length || c >= rows[0].length) return false;
+    }
     for (const e of [...(scene.walls || []), ...(scene.open || [])]) {
       const match = /^(\d+),(\d+),([RD])$/.exec(e);
       if (!match) return false;

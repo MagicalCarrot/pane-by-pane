@@ -13,6 +13,7 @@ function openDb(): Promise<IDBDatabase> {
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error ?? new Error('Cannot open local puzzle storage'));
+    request.onblocked = () => reject(new Error('Local puzzle storage is blocked'));
   });
 }
 
@@ -24,6 +25,8 @@ export async function readPersonalPack(): Promise<PresetPack | null> {
       const request = transaction.objectStore(STORE).get(PERSONAL_KEY);
       request.onsuccess = () => resolve((request.result as PresetPack | undefined) ?? null);
       request.onerror = () => reject(request.error ?? new Error('Cannot read local puzzle pack'));
+      transaction.onerror = () => reject(transaction.error ?? new Error('Cannot read local puzzle pack'));
+      transaction.onabort = () => reject(transaction.error ?? new Error('Puzzle pack read aborted'));
     });
   } finally {
     db.close();

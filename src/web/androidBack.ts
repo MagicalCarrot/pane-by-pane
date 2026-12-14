@@ -12,8 +12,8 @@ export function chooseBackAction(dialogId: string | null, chapterOpen: boolean, 
 }
 
 export interface NativeAppPlugin {
-  addListener(event: 'backButton', callback: () => void): Promise<unknown>;
-  minimizeApp(): Promise<void>;
+  addListener(event: 'backButton', callback: () => void): unknown;
+  minimizeApp(): unknown;
 }
 
 export interface CapacitorBridge {
@@ -39,10 +39,18 @@ export function installAndroidBack(onBack: () => boolean, cap: CapacitorBridge |
     } satisfies NativeAppPlugin : undefined);
   if (!app) return false;
 
-  void app.addListener('backButton', () => {
-    if (onBack()) return;
-    // Keep the WebView and its local progress intact; don't navigate to a dead URL.
-    void app.minimizeApp().catch((err: unknown) => console.warn('Could not minimize Android app', err));
-  }).catch((err: unknown) => console.warn('Could not register Android Back button', err));
+  try {
+    void Promise.resolve(app.addListener('backButton', () => {
+      if (onBack()) return;
+      // Keep the WebView and its local progress intact; don't navigate to a dead URL.
+      try {
+        void Promise.resolve(app.minimizeApp()).catch((err: unknown) => console.warn('Could not minimize Android app', err));
+      } catch (err) {
+        console.warn('Could not minimize Android app', err);
+      }
+    })).catch((err: unknown) => console.warn('Could not register Android Back button', err));
+  } catch (err) {
+    console.warn('Could not register Android Back button', err);
+  }
   return true;
 }

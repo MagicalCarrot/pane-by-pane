@@ -39,8 +39,15 @@ const chapterNumber = (name: string) => {
   return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
 };
 
+const chapterRank = (name: string): number => {
+  const lower = name.toLowerCase();
+  if (lower.includes('finalboss') || lower.includes('final-boss')) return 1;
+  return 0;
+};
+
 export function compareChapters(a: string, b: string): number {
   return chapterNumber(a) - chapterNumber(b) ||
+    chapterRank(a) - chapterRank(b) ||
     a.localeCompare(b, 'en', { numeric: true, sensitivity: 'base' });
 }
 
@@ -66,8 +73,8 @@ export function organizeLevels(entries: readonly LevelEntry[]): LevelZone[] {
       .map(([name, levels]) => ({
         key: `${key}/${name}`, name,
         levels: levels.sort((a, b) => a.level.difficulty - b.level.difficulty ||
-          a.level.id.split('/').at(-1)!.localeCompare(
-            b.level.id.split('/').at(-1)!, 'en', {numeric:true, sensitivity:'base'},
+          a.level.id.split('/').at(-1)!.trim().localeCompare(
+            b.level.id.split('/').at(-1)!.trim(), 'en', {numeric:true, sensitivity:'base'},
           ) || a.key.localeCompare(b.key)),
       }));
     return { key, name: group.name, chapters, count: chapters.reduce((n, c) => n + c.levels.length, 0) };

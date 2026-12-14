@@ -1,12 +1,15 @@
 import { initialState, propagate, verify, type Engine } from '../engine/engine.ts';
 import { allDeductions } from '../engine/logical.ts';
+import type { Deduction } from '../engine/rules/rule.ts';
 import { M } from './i18n.ts';
-import { JOIN, WALL as EWALL, type State } from '../engine/state.ts';
+import { JOIN, State, UNKNOWN, WALL as EWALL } from '../engine/state.ts';
 import { WALL, type PlayerState } from './model.ts';
 import { edgeBetween, neighbourInDirection, vertexCells, vertexEdges } from '../engine/grid.ts';
 import { isRectangle } from '../engine/rules/boxy.ts';
+import { fenceRotations } from '../engine/rules/foreign.ts';
 import { canonical, parseKey, regionKey, shapeSize } from '../engine/shape.ts';
 import type { Puzzle } from '../engine/types.ts';
+import { ROSE_GLYPHS } from './board.ts';
 
 /**
  * Bridge between the player's marks and the puzzle engine: completion in
@@ -112,6 +115,8 @@ export function findViolations(puzzle: Puzzle, ps: PlayerState): Violations {
   let bricky = false;
   let loopy = false;
   const palisades: { cell: number; sides: number }[] = [];
+  const fenceShapes: { cell: number; sides: number }[] = [];
+  const compasses: { cell: number; up: number; down: number; left: number; right: number }[] = [];
   const towers: { x: number; y: number; count: number }[] = [];
   let boxy = false;
   let nonBoxy = false;
@@ -127,13 +132,15 @@ export function findViolations(puzzle: Puzzle, ps: PlayerState): Violations {
         if (c.min !== undefined) rangeMin = Math.max(rangeMin, c.min);
         if (c.max !== undefined) rangeMax = Math.min(rangeMax, c.max);
         break;
-      case 'shapeBank':
-        bank = new Set(c.shapes.map((k) => canonical(parseKey(k))));
-        for (const k of bank) {
-          bankMin = Math.min(bankMin, shapeSize(k));
-          bankMax = Math.max(bankMax, shapeSize(k));
+      case 'shapeBank': {
+        const nextBank = new Set(c.shapes.map((k) => canonical(parseKey(k))));
+        if (bank === null) bank = nextBank;
+        else {
+          const prev: Set<string> = bank;
+          bank = new Set([...prev].filter((k) => nextBank.has(k)));
         }
         break;
+      }
       case 'gemini':
       case 'delta':
         markers.push({ edge: edgeBetween(g, c.edge.a, c.edge.b), kind: c.type });
@@ -165,6 +172,12 @@ export function findViolations(puzzle: Puzzle, ps: PlayerState): Violations {
       case 'palisade':
         palisades.push({ cell: c.cell, sides: c.sides });
         break;
+      case 'fenceShape':
+        fenceShapes.push({ cell: c.cell, sides: c.sides });
+        break;
+      case 'compass':
+        compasses.push({ cell: c.cell, up: c.up, down: c.down, left: c.left, right: c.right });
+        break;
       case 'watchtower':
         towers.push({ x: c.x, y: c.y, count: c.count });
         break;
@@ -186,10 +199,38 @@ export function findViolations(puzzle: Puzzle, ps: PlayerState): Violations {
         break;
     }
   }
+  if (bank) {
+    for (const k of bank) {
+      bankMin = Math.min(bankMin, shapeSize(k));
+      bankMax = Math.max(bankMax, shapeSize(k));
+    }
+  }
   const minSize = Math.max(rangeMin, bank ? bankMin : 1);
   const maxSize = Math.min(rangeMax, bank ? bankMax : Infinity);
+  const compassByCell = new Map(compasses.map((cp) => [cp.cell, cp]));
+  const compassCounts = (cell: number, cells: number[]) => {
+    const cx = cell % g.w;
+    const cy = (cell - cx) / g.w;
+    let up = 0, down = 0, left = 0, right = 0;
+    for (const c of cells) {
+      if (c === cell) continue;
+      const px = c % g.w;
+      const py = (c - px) / g.w;
+      if (py < cy) up++;
+      if (py > cy) down++;
+      if (px < cx) left++;
+      if (px > cx) right++;
+    }
+    return { up, down, left, right };
+  };
   // Solitude counts every cell clue as a symbol
-  const symbolCells = new Set<number>([...numbers.keys(), ...polys.keys(), ...palisades.map((p) => p.cell)]);
+  const symbolCells = new Set<number>([
+    ...numbers.keys(),
+    ...polys.keys(),
+    ...palisades.map((p) => p.cell),
+    ...fenceShapes.map((f) => f.cell),
+    ...compasses.map((cp) => cp.cell),
+  ]);
   if (rose) for (let c = 0; c < g.cells; c++) if (rose.symbolOf[c] >= 0) symbolCells.add(c);
   const symbolCount = (cells: number[]) => cells.filter((c) => symbolCells.has(c)).length;
 
@@ -213,19 +254,36 @@ export function findViolations(puzzle: Puzzle, ps: PlayerState): Violations {
     for (const c of cells) bad.add(c);
   };
 
-  // wall regions: can only shrink (fixed walls count as walls)
-  const byWalls = ps.labelsByWalls();
+  // Separate regions at explicit walls (drawn or fixed) AND at boundaries between
+  // two different painted regions, so adjacent differently-coloured painted tiles
+  // are evaluated as distinct regions even before walls are drawn between them.
+  const isSeparated = (e: number): boolean => {
+    if (ps.isWall(e)) return true;
+    const a = g.edgeA[e];
+    const b = g.edgeB[e];
+    return ps.paint[a] !== 0 && ps.paint[b] !== 0 && ps.paint[a] !== ps.paint[b];
+  };
+  const byWalls = ps.components((e) => !isSeparated(e));
   const wallRegions = groups(byWalls);
   for (const cells of wallRegions) {
     const n = cells.length;
     let v = n < minSize;
     const key = bank || polys.size ? regionKey(g.w, cells) : '';
-    if (bank && n <= bankMax && !bank.has(key)) v = true;
+    // A walled pocket of size n can only be guaranteed indivisible under Shape Bank
+    // when n < 2 * bankMin (otherwise it may still split into smaller bank shapes,
+    // e.g. a 1x4 strip splitting into two 1x2 dominoes).
+    if (bank && n <= bankMax && n < 2 * bankMin && !bank.has(key)) v = true;
     for (const c of cells) {
       const num = numbers.get(c);
       if (num !== undefined && n < num) v = true;
       const pk = polys.get(c);
       if (pk !== undefined && (n < shapeSize(pk) || (n === shapeSize(pk) && key !== pk))) v = true;
+      const cp = compassByCell.get(c);
+      if (cp) {
+        const cnt = compassCounts(c, cells);
+        if ((cp.up >= 0 && cnt.up < cp.up) || (cp.down >= 0 && cnt.down < cp.down) ||
+            (cp.left >= 0 && cnt.left < cp.left) || (cp.right >= 0 && cnt.right < cp.right)) v = true;
+      }
     }
     if (rose && symbolMask(cells).mask !== (1 << rose.k) - 1) v = true;
     if (solitude && symbolCount(cells) === 0) v = true;
@@ -255,6 +313,12 @@ export function findViolations(puzzle: Puzzle, ps: PlayerState): Violations {
         ps2.add(pk);
         if (n > shapeSize(pk)) v = true;
       }
+      const cp = compassByCell.get(c);
+      if (cp) {
+        const cnt = compassCounts(c, cells);
+        if ((cp.up >= 0 && cnt.up > cp.up) || (cp.down >= 0 && cnt.down > cp.down) ||
+            (cp.left >= 0 && cnt.left > cp.left) || (cp.right >= 0 && cnt.right > cp.right)) v = true;
+      }
     }
     if (nums.size > 1 || ps2.size > 1) v = true;
     if (rose && symbolMask(cells).dup) v = true;
@@ -280,6 +344,12 @@ export function findViolations(puzzle: Puzzle, ps: PlayerState): Violations {
       if (num !== undefined && num !== n) v = true;
       const pk = polys.get(c);
       if (pk !== undefined && pk !== key) v = true;
+      const cp = compassByCell.get(c);
+      if (cp) {
+        const cnt = compassCounts(c, cells);
+        if ((cp.up >= 0 && cnt.up !== cp.up) || (cp.down >= 0 && cnt.down !== cp.down) ||
+            (cp.left >= 0 && cnt.left !== cp.left) || (cp.right >= 0 && cnt.right !== cp.right)) v = true;
+      }
     }
     if (rose) {
       const { mask, dup } = symbolMask(cells);
@@ -293,7 +363,7 @@ export function findViolations(puzzle: Puzzle, ps: PlayerState): Violations {
   // pairwise between definite neighbours
   if (sizeSep || mingle || markers.length) {
     for (let e = 0; e < g.edges; e++) {
-      if (!ps.isWall(e)) continue;
+      if (!isSeparated(e)) continue;
       const la = byWalls[g.edgeA[e]];
       const lb = byWalls[g.edgeB[e]];
       if (la === lb) continue;
@@ -302,8 +372,8 @@ export function findViolations(puzzle: Puzzle, ps: PlayerState): Violations {
       if (!A || !B) continue;
       let bad = sizeSep && A.length === B.length;
       if (mingle && shapeOf.get(la) === shapeOf.get(lb)) bad = true;
-      const m = markers.find((mk) => mk.edge === e);
-      if (m) {
+      for (const m of markers) {
+        if (m.edge !== e) continue;
         const sameShape = shapeOf.get(la) === shapeOf.get(lb);
         if (m.kind === 'gemini' && !sameShape) bad = true;
         if (m.kind === 'delta' && sameShape) bad = true;
@@ -333,33 +403,71 @@ export function findViolations(puzzle: Puzzle, ps: PlayerState): Violations {
       }
     }
   }
-  // palisade: a drawn wall on a side that joins, or paint across a side that is a border
+  // palisade: a border on a side that joins, or paint across a side that is a border
   for (const p of palisades) {
     for (let dir = 0; dir < 4; dir++) {
       const n = neighbourInDirection(g, p.cell, dir);
       if (n < 0) continue;
       const e = edgeBetween(g, p.cell, n);
       const wall = ((p.sides >> dir) & 1) === 1;
-      if (!wall && ps.edge[e] === WALL) bad.add(p.cell);
+      if (!wall && isSeparated(e)) bad.add(p.cell);
       if (wall && ps.paint[p.cell] !== 0 && ps.paint[p.cell] === ps.paint[n]) bad.add(p.cell);
     }
   }
-  // bricky: four walls at a vertex; loopy: a wall touching the frame, or a vertex whose edges are all drawn with an odd count
+  // fenceShape: rotation-invariant palisade — flag if no rotation is compatible with current walls/paint/frame
+  for (const f of fenceShapes) {
+    const anyValid = fenceRotations(f.sides).some((r) => {
+      for (let dir = 0; dir < 4; dir++) {
+        const n = neighbourInDirection(g, f.cell, dir);
+        const wall = ((r >> dir) & 1) === 1;
+        if (n < 0) {
+          if (!wall) return false;
+          continue;
+        }
+        const e = edgeBetween(g, f.cell, n);
+        if (!wall && isSeparated(e)) return false;
+        if (wall && ps.paint[f.cell] !== 0 && ps.paint[f.cell] === ps.paint[n]) return false;
+      }
+      return true;
+    });
+    if (!anyValid) bad.add(f.cell);
+  }
+  // bricky: four borders at a vertex; loopy: a border touching the frame, or a vertex whose edges are all decided with an odd border count
   if (bricky || loopy) {
     for (let y = 0; y <= g.h; y++) {
       for (let x = 0; x <= g.w; x++) {
         const edges = vertexEdges(g, x, y);
         if (!edges.length) continue;
-        const walls = edges.filter((e) => ps.isWall(e)).length;
+        const walls = edges.filter((e) => isSeparated(e)).length;
+        const joins = edges.filter((e) => !isSeparated(e) && ps.paint[g.edgeA[e]] !== 0 && ps.paint[g.edgeA[e]] === ps.paint[g.edgeB[e]]).length;
         const cells = vertexCells(g, x, y).filter((c) => c >= 0);
         if (bricky && edges.length === 4 && walls === 4) flag(cells);
-        if (loopy && walls % 2 === 1 && (edges.length === 1 || walls === edges.length)) flag(cells);
+        if (loopy && walls % 2 === 1 && (edges.length === 1 || walls + joins === edges.length)) flag(cells);
       }
     }
   }
-  // watchtower: every cell around the vertex definite → exact count
+  // watchtower: flag immediate contradictions (too few possible regions via paint,
+  // or split around a 1-dot tower) as well as exact count once all incident cells are definite.
   for (const t of towers) {
     const cells = vertexCells(g, t.x, t.y).filter((c) => c >= 0);
+    if (!cells.length) continue;
+    // Count upper bound on distinct regions given cells already merged by paint.
+    const paintGroups = new Set<number>();
+    let unpainted = 0;
+    for (const c of cells) {
+      if (ps.paint[c]) paintGroups.add(ps.paint[c]);
+      else unpainted++;
+    }
+    if (paintGroups.size + unpainted < t.count) {
+      flag(cells);
+      continue;
+    }
+    // For count === 1, every incident cell belongs to the same region, so any wall
+    // or colour split on an edge touching this vertex immediately breaks the tower.
+    if (t.count === 1 && (new Set(cells.map((c) => byWalls[c])).size > 1 || vertexEdges(g, t.x, t.y).some((e) => isSeparated(e)))) {
+      flag(cells);
+      continue;
+    }
     if (!cells.every((c) => definite.has(byWalls[c]))) continue;
     if (new Set(cells.map((c) => byWalls[c])).size !== t.count) flag(cells);
   }
@@ -412,8 +520,6 @@ export interface Mistake {
   /** cells wrongly painted as one region (empty for a wall) */
   cells: number[];
 }
-
-const ROSE_GLYPHS = ['○', '△', '□', '☆', '◇', '♡'];
 
 /** Short name for a component as the player sees it: by its clue if it has one. */
 function describe(puzzle: Puzzle, cells: number[], grid: PlayerState['grid']): string {
@@ -497,14 +603,45 @@ export function nextHint(engine: Engine, ps: PlayerState, solution: ArrayLike<nu
     if (f.value === JOIN && !sameInSolution) return { kind: 'mistake', edge: -1, cells: [a, b] };
   }
   if (!stateFromPlayer(engine, ps)) return { kind: 'mistake', edge: -1, cells: [] };
+  if (checkCompletion(engine, ps).done) return null;
   // Deduce relative to what the player has marked, not to everything the
   // engine could already infer — otherwise every hint would be a what-if.
-  const state = initialState(engine, { propagate: false });
-  if (!state) return null;
+  // Keep non-fixed init deductions (marker-wall, same-symbol, one-symbol,
+  // palisade, watchtower) as unmarked tier-1 candidates until the player marks them.
+  const state = new State(engine.grid);
+  const initOut: Deduction[] = [];
+  for (const r of engine.rules) if (!r.init(state, initOut)) return null;
+  for (const d of initOut) {
+    if (d.technique === 'fixed-wall' && !state.setEdge(d.edge, d.value)) return null;
+  }
   for (const f of facts) if (!state.setEdge(f.edge, f.value)) return null;
-  if (state.isComplete()) return null;
-  const ds = allDeductions(engine, state);
-  if (!ds || !ds.length) return null;
+  const paintSeparated = (e: number): boolean => {
+    const a = g.edgeA[e];
+    const b = g.edgeB[e];
+    return ps.paint[a] !== 0 && ps.paint[b] !== 0 && ps.paint[a] !== ps.paint[b] && solution[a] !== solution[b];
+  };
+  let ds: Deduction[] = [];
+  const seenInit = new Set<number>();
+  for (const d of initOut) {
+    if (d.technique === 'fixed-wall') continue;
+    if (d.value === EWALL && paintSeparated(d.edge)) continue;
+    if (state.edge[d.edge] === UNKNOWN && !seenInit.has(d.edge)) {
+      seenInit.add(d.edge);
+      ds.push(d);
+    }
+  }
+  if (!ds.length) {
+    for (const d of initOut) {
+      if (state.edge[d.edge] === UNKNOWN && !state.setEdge(d.edge, d.value)) return null;
+    }
+    for (let e = 0; e < g.edges; e++) {
+      if (state.edge[e] === UNKNOWN && paintSeparated(e) && !state.setEdge(e, EWALL)) return null;
+    }
+    if (state.isComplete()) return null;
+    const more = allDeductions(engine, state);
+    if (!more || !more.length) return null;
+    ds = more;
+  }
   // nearest to the latest mark
   let lastCell = -1;
   let lastStamp = 0;
@@ -519,7 +656,7 @@ export function nextHint(engine: Engine, ps: PlayerState, solution: ArrayLike<nu
   // the "subject" is the side with more information (a clue, or more cells)
   const clueCells = new Set<number>();
   for (const c of engine.puzzle.clues) {
-    if (c.type === 'areaNumber' || c.type === 'polyomino' || c.type === 'palisade') clueCells.add(c.cell);
+    if (c.type === 'areaNumber' || c.type === 'polyomino' || c.type === 'palisade' || c.type === 'fenceShape' || c.type === 'compass') clueCells.add(c.cell);
     if (c.type === 'rose') for (const s of c.symbols) clueCells.add(s.cell);
   }
   const info = (cells: number[]) => cells.filter((c) => clueCells.has(c)).length * 100 + cells.length;

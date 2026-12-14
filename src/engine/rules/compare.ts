@@ -18,31 +18,39 @@ import type { Deduction, Rule } from './rule.ts';
  */
 export class InequalityRule implements Rule {
   readonly kind = 'inequality';
-  /** [edge, cell on the larger side] */
-  private marks: [number, number][];
+  /** [edge, cell on the larger side, cell on the smaller side] */
+  private marks: [number, number, number][];
+  /** Marks incident to each cell (for O(|cells|) placementConflict). */
+  private marksAtCell: [number, number, number][][];
 
   constructor(clues: InequalityClue[], grid: Grid) {
     this.marks = clues.map((c) => {
       const e = edgeBetween(grid, c.edge.a, c.edge.b);
       if (e < 0) throw new Error(`inequality clue on non-adjacent cells ${c.edge.a},${c.edge.b}`);
-      return [e, c.larger === 'a' ? c.edge.a : c.edge.b];
+      const big = c.larger === 'a' ? c.edge.a : c.edge.b;
+      const small = c.larger === 'a' ? c.edge.b : c.edge.a;
+      return [e, big, small];
     });
+    this.marksAtCell = Array.from({ length: grid.cells }, () => []);
+    for (const m of this.marks) {
+      this.marksAtCell[m[1]].push(m);
+      this.marksAtCell[m[2]].push(m);
+    }
   }
 
   init(_state: State, out: Deduction[]): boolean {
-    for (const [e] of this.marks) out.push({ edge: e, value: WALL, technique: 'marker-wall', tier: 1 });
+    for (const m of this.marks) out.push({ edge: m[0], value: WALL, technique: 'marker-wall', tier: 1 });
     return true;
   }
 
-  private sides(state: State, e: number, big: number): [Comp, Comp] {
-    const g = state.grid;
-    const other = g.edgeA[e] === big ? g.edgeB[e] : g.edgeA[e];
-    return [state.comp(big), state.comp(other)];
-  }
-
   propagate(state: State): boolean {
-    for (const [e, big] of this.marks) {
-      const [A, B] = this.sides(state, e, big);
+    const compOf = state.compOf;
+    const compById = state.compById;
+    const marks = this.marks;
+    for (let i = 0; i < marks.length; i++) {
+      const m = marks[i];
+      const A = compById[compOf[m[1]]]!;
+      const B = compById[compOf[m[2]]]!;
       if (A === B) return false;
       if (!state.narrow(A, B.lo + 1, A.hi)) return false;
       if (!state.narrow(B, B.lo, A.hi - 1)) return false;
@@ -51,32 +59,32 @@ export class InequalityRule implements Rule {
   }
 
   placementConflict(state: State, _base: Comp, cells: readonly number[], inside: Int32Array, stamp: number): boolean {
-    const g = state.grid;
     const n = cells.length;
-    for (const [e, big] of this.marks) {
-      const a = g.edgeA[e];
-      const b = g.edgeB[e];
-      const ia = inside[a] === stamp;
-      const ib = inside[b] === stamp;
-      if (ia && ib) return true;
-      if (!ia && !ib) continue;
-      const mine = ia ? a : b;
-      const other = state.comp(ia ? b : a);
-      // the placed region is the larger side: it must beat the other's smallest possible area
-      if (mine === big ? n <= other.lo : n >= other.hi) return true;
+    const compOf = state.compOf;
+    const compById = state.compById;
+    for (let ci = 0; ci < n; ci++) {
+      const c = cells[ci];
+      const list = this.marksAtCell[c];
+      for (let mi = 0; mi < list.length; mi++) {
+        const m = list[mi];
+        const big = m[1];
+        const otherCellIdx = c === big ? m[2] : big;
+        if (inside[otherCellIdx] === stamp) return true;
+        const other = compById[compOf[otherCellIdx]]!;
+        if (c === big ? n <= other.lo : n >= other.hi) return true;
+      }
     }
     return false;
   }
 
   check(g: Grid, labels: Labels, regions: number[][]): boolean {
-    for (const [e, big] of this.marks) {
-      const a = labels[g.edgeA[e]];
-      const b = labels[g.edgeB[e]];
+    for (const m of this.marks) {
+      const a = labels[m[1]];
+      const b = labels[m[2]];
       if (a === b) return false;
-      const bigLabel = labels[big];
-      const small = bigLabel === a ? b : a;
-      if (regions[bigLabel].length <= regions[small].length) return false;
+      if (regions[a].length <= regions[b].length) return false;
     }
+    void g;
     return true;
   }
 }
@@ -84,6 +92,7 @@ export class InequalityRule implements Rule {
 export class DifferenceRule implements Rule {
   readonly kind = 'difference';
   private marks: [number, number][];
+  private marksAtCell: [number, number, number][][];
 
   constructor(clues: DifferenceClue[], grid: Grid) {
     this.marks = clues.map((c) => {
@@ -92,6 +101,13 @@ export class DifferenceRule implements Rule {
       if (!Number.isInteger(c.value) || c.value < 0) throw new Error('difference value must be a non-negative integer');
       return [e, c.value];
     });
+    this.marksAtCell = Array.from({ length: grid.cells }, () => []);
+    for (const [e, n] of this.marks) {
+      const a = grid.edgeA[e];
+      const b = grid.edgeB[e];
+      this.marksAtCell[a].push([b, n, e]);
+      this.marksAtCell[b].push([a, n, e]);
+    }
   }
 
   init(_state: State, out: Deduction[]): boolean {
@@ -103,18 +119,30 @@ export class DifferenceRule implements Rule {
   private narrowSide(state: State, A: Comp, B: Comp, n: number): boolean {
     if (B.lo === B.hi) {
       const x = B.lo;
-      const cands = [x - n, x + n].filter((v) => v >= 1 && v >= A.lo && v <= A.hi);
-      if (cands.length === 0) return false;
-      return state.narrow(A, Math.min(...cands), Math.max(...cands));
+      const v1 = x - n;
+      const v2 = x + n;
+      const ok1 = v1 >= 1 && v1 >= A.lo && v1 <= A.hi;
+      const ok2 = v2 >= 1 && v2 >= A.lo && v2 <= A.hi;
+      if (!ok1 && !ok2) return false;
+      const lo = ok1 ? v1 : v2;
+      const hi = ok2 ? v2 : v1;
+      return state.narrow(A, lo, hi);
     }
     return state.narrow(A, B.lo - n, B.hi + n);
   }
 
   propagate(state: State): boolean {
     const g = state.grid;
-    for (const [e, n] of this.marks) {
-      const A = state.comp(g.edgeA[e]);
-      const B = state.comp(g.edgeB[e]);
+    const edgeA = g.edgeA;
+    const edgeB = g.edgeB;
+    const compOf = state.compOf;
+    const compById = state.compById;
+    const marks = this.marks;
+    for (let i = 0; i < marks.length; i++) {
+      const e = marks[i][0];
+      const n = marks[i][1];
+      const A = compById[compOf[edgeA[e]]]!;
+      const B = compById[compOf[edgeB[e]]]!;
       if (A === B) return false;
       if (!this.narrowSide(state, A, B, n) || !this.narrowSide(state, B, A, n)) return false;
     }
@@ -122,18 +150,22 @@ export class DifferenceRule implements Rule {
   }
 
   placementConflict(state: State, _base: Comp, cells: readonly number[], inside: Int32Array, stamp: number): boolean {
-    const g = state.grid;
     const size = cells.length;
-    for (const [e, n] of this.marks) {
-      const a = g.edgeA[e];
-      const b = g.edgeB[e];
-      const ia = inside[a] === stamp;
-      const ib = inside[b] === stamp;
-      if (ia && ib) return true;
-      if (!ia && !ib) continue;
-      const other = state.comp(ia ? b : a);
-      const fits = (v: number) => v >= 1 && v >= other.lo && v <= other.hi;
-      if (!fits(size - n) && !fits(size + n)) return true;
+    const compOf = state.compOf;
+    const compById = state.compById;
+    for (let ci = 0; ci < size; ci++) {
+      const list = this.marksAtCell[cells[ci]];
+      for (let mi = 0; mi < list.length; mi++) {
+        const otherCellIdx = list[mi][0];
+        if (inside[otherCellIdx] === stamp) return true;
+        const n = list[mi][1];
+        const other = compById[compOf[otherCellIdx]]!;
+        const v1 = size - n;
+        const v2 = size + n;
+        const ok1 = v1 >= 1 && v1 >= other.lo && v1 <= other.hi;
+        const ok2 = v2 >= 1 && v2 >= other.lo && v2 <= other.hi;
+        if (!ok1 && !ok2) return true;
+      }
     }
     return false;
   }

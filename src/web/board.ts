@@ -1,11 +1,15 @@
 import { edgeBetween, type Grid } from '../engine/grid.ts';
+import { canonicalFenceSides } from '../engine/rules/foreign.ts';
 import { parseKey, type ShapeKey } from '../engine/shape.ts';
 import type { Puzzle } from '../engine/types.ts';
 import type { Hint, Mistake } from './analysis.ts';
 import { Haptics } from './haptics.ts';
 import { isBoardViewportControl, preventBoardTouchDefault } from './boardTouch.ts';
 import { boardRotationTransform, pointOnRotatedBoard, sizeBoard, type BoardRotation } from './boardGeometry.ts';
-import { borderEdgesOnStroke, nearestBorder, paintCellsOnStroke, type BoardPoint } from './boardStroke.ts';
+import {
+  borderEdgeCoord, borderEdgesOnStroke, nearestBorder, paintCellsOnStroke,
+  type BoardPoint, type StrokeAxis,
+} from './boardStroke.ts';
 import {
   clampBoardView, defaultBoardView, movePinch, startPinch,
   type BoardView, type PinchStart, type ScreenPoint,
@@ -25,9 +29,30 @@ export function refreshBoardPalette(): void {
   paintColors = HUES.map((hue) => tintedPane(hue, palette));
 }
 const CLUE_FONT = "'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, serif";
-const REDUCED_MOTION = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+function prefersReducedMotion(): boolean {
+  return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
 
-const ROSE_GLYPHS = ['○', '△', '□', '☆', '◇', '♡'];
+/** Rose Window shape glyphs (distinguishable by shape regardless of pane colour). */
+export const ROSE_GLYPHS = ['○', '△', '□', '☆', '◇', '♡'] as const;
+
+/** Watchtower dice-dot offsets (fraction of circle radius) for 1..4 regions. */
+export const WATCHTOWER_DOTS: Record<number, readonly (readonly [number, number])[]> = {
+  1: [[0, 0]],
+  2: [[-0.42, 0.42], [0.42, -0.42]],
+  3: [[-0.42, 0.42], [0, 0], [0.42, -0.42]],
+  4: [[-0.42, -0.42], [0.42, -0.42], [-0.42, 0.42], [0.42, 0.42]],
+};
+
+/** Rotatable Palisade (fenceShape) canonical bitmask -> diamond sides [NW, NE, SW, SE]. */
+export const FENCE_DIAMOND_SIDES: Record<number, readonly [number, number, number, number]> = {
+  0: [0, 0, 0, 0],
+  1: [0, 0, 0, 1],
+  3: [1, 1, 0, 0],
+  5: [0, 1, 1, 0],
+  7: [0, 1, 1, 1],
+  15: [1, 1, 1, 1],
+};
 const LONG_PRESS_MS = 450;
 const MOVE_SLOP = 8;
 const BOARD_ROTATION_KEY = 'pbp:boardRotation';
@@ -49,6 +74,8 @@ export interface BoardCallbacks {
   onChange(): void;
   /** area counter shown/hidden (long press on a cell) */
   onArea(info: { cell: number; count: number } | null): void;
+  /** called when board interaction dismisses an active hint without making a change */
+  onHintClear?(): void;
 }
 
 type Hit = { cell: number; zone: 'inner' | 'band'; edge: number };
@@ -62,11 +89,10 @@ type Hit = { cell: number; zone: 'inner' | 'band'; edge: number };
  *   double-tap painted cell walls the whole region (the first tap's erase is taken back)
  *   drag (from anywhere)    paint: extend the region of the start cell (never across a wall);
  *                           if the drag's first new cell is already part of that same
- *                           region, the whole stroke erases instead (a quick way to clear
- *                           a region without switching to eraser mode)
+ *                           region, the whole stroke erases instead
  *   tap on a border         toggle a wall; drag along borders to draw/erase a continuous line
+ *   right-click / drag      erase paint or delete borders
  *   long-press on a cell    show the size of its paint region, or of the empty area around it
- *   eraser mode             tap/drag removes paint (walls are removed by tapping them)
  */
 export class Board {
   readonly canvas: HTMLCanvasElement;
@@ -85,7 +111,8 @@ export class Board {
   puzzle: Puzzle | null = null;
   grid: Grid | null = null;
   ps: PlayerState | null = null;
-  eraser = false;
+  /** selected paint hue index (0..HUES.length-1), or null for automatic colour selection */
+  selectedHue: number | null = null;
   /** when set, this state is drawn instead of the player's and input is ignored (solution reveal) */
   reveal: PlayerState | null = null;
   hint: Hint | Mistake | null = null;
@@ -96,6 +123,10 @@ export class Board {
   /** fixed walls the player painted across (drawn hatched) */
   errorEdges: Set<number> = new Set();
   private hatch: CanvasPattern | null = null;
+  private hatchKey = '';
+  /** Largest bounding dimension among polyomino clues on the current puzzle (for uniform tile scale). */
+  private maxPolyDim = 4;
+  private resizeObserver: ResizeObserver | null = null;
   /** A single deterministic texture tile, replaced when theme/DPR/cell-scale changes. */
   private readonly grainCache = new GlassTextureCache();
   /** the window is finished by the player (lights up) */
@@ -126,14 +157,25 @@ export class Board {
 
   // gesture state
   private pointerId = -1;
+  private downButton = 0;
+  private downPointerType = '';
+  private downShift = false;
+  /** Latest non-touch cursor position for Hold-Ctrl region area inspection. */
+  private hoverClientPos: [number, number] | null = null;
+  private ctrlInspecting = false;
+  private ctrlInspectCell = -1;
   /** Touch slop is measured in visible screen pixels, not scaled board pixels. */
   private downClientPos: [number, number] = [0, 0];
+  private downBoardPos: BoardPoint | null = null;
   private downHit: Hit | null = null;
   private moved = false;
   private changed = false;
   private gesture: 'none' | 'paint' | 'wall' | 'consumed' = 'none';
   private lastBoardPos: BoardPoint | null = null;
   private strokeWallValue: 0 | 1 = WALL;
+  private wallAxis: StrokeAxis | null = null;
+  private wallLineCoord = 0;
+  private wallTurnOrigin: BoardPoint | null = null;
   private strokeEdges = new Set<number>();
   /** decided lazily, the first time a paint drag reaches a cell other than the start cell */
   private dragMode: 'extend' | 'erase' | null = null;
@@ -141,7 +183,7 @@ export class Board {
   private longTimer: number | null = null;
   private areaCells: number[] | null = null;
   /** the painted cell a tap just cleared, for the double-tap that walls its region */
-  private lastErase: { cell: number; at: number } | null = null;
+  private lastErase: { cell: number; at: number; rev: number } | null = null;
 
   constructor(canvas: HTMLCanvasElement, cb: BoardCallbacks) {
     this.canvas = canvas;
@@ -163,6 +205,13 @@ export class Board {
     viewport.addEventListener('pointermove', (e) => this.onMove(e));
     viewport.addEventListener('pointerup', (e) => this.onUp(e));
     viewport.addEventListener('pointercancel', (e) => this.onCancel(e));
+    viewport.addEventListener('lostpointercapture', (e) => this.onCancel(e));
+    viewport.addEventListener('pointerleave', (e) => {
+      if (e.pointerType !== 'touch') {
+        this.hoverClientPos = null;
+        if (this.ctrlInspecting) this.clearCtrlArea();
+      }
+    });
     viewport.addEventListener('contextmenu', (e) => e.preventDefault());
     this.resetViewButton.addEventListener('click', () => this.resetView());
     this.rotateButton.addEventListener('click', () => this.rotateBoard());
@@ -174,23 +223,63 @@ export class Board {
       viewport.addEventListener(t, preventBoardTouchDefault, { passive: false });
     }
     window.addEventListener('resize', () => this.layout());
+    window.addEventListener('blur', () => this.cancelInteraction());
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Control' && !e.repeat && this.pointerId === -1 && this.hoverClientPos) {
+        this.ctrlInspecting = true;
+        this.updateCtrlArea();
+      }
+    });
+    window.addEventListener('keyup', (e) => {
+      if (e.key === 'Control' && this.ctrlInspecting) this.clearCtrlArea();
+    });
+    if (typeof ResizeObserver === 'function') {
+      this.resizeObserver = new ResizeObserver(() => {
+        if (this.viewport.clientWidth > 0 && this.viewport.clientHeight > 0) this.layout();
+      });
+      this.resizeObserver.observe(viewport);
+    }
   }
 
   setPuzzle(p: Puzzle, ps: PlayerState): void {
     this.puzzle = p;
     this.ps = ps;
     this.grid = ps.grid;
+    let polyMax = 1;
+    for (const clue of p.clues) {
+      if (clue.type !== 'polyomino') continue;
+      let w = 0;
+      let h = 0;
+      for (const [px, py] of parseKey(clue.shape)) {
+        if (px + 1 > w) w = px + 1;
+        if (py + 1 > h) h = py + 1;
+      }
+      polyMax = Math.max(polyMax, w, h);
+    }
+    this.maxPolyDim = polyMax;
     this.reveal = null;
     this.hint = null;
     this.errors = new Set();
     this.errorEdges = new Set();
     this.brush = 0;
+    this.lastErase = null;
+    this.areaCells = null;
+    this.ctrlInspecting = false;
+    this.ctrlInspectCell = -1;
+    this.downHit = null;
+    this.moved = false;
+    this.changed = false;
+    this.gesture = 'none';
+    this.dragMode = null;
     this.cancelLongPress();
     this.touchPoints.clear();
     this.pinch = null;
     this.blockPainting = false;
     this.pointerId = -1;
+    this.downBoardPos = null;
     this.lastBoardPos = null;
+    this.wallAxis = null;
+    this.wallTurnOrigin = null;
     this.strokeEdges.clear();
     this.haptics.end(false);
     this.grainCache.invalidate();
@@ -212,6 +301,8 @@ export class Board {
 
   layout(): void {
     if (!this.grid) return;
+    const hasWatchtower = this.puzzle?.clues.some((c) => c.type === 'watchtower') ?? false;
+    this.pad = hasWatchtower ? 16 : 12;
     // The flex viewport already excludes the rule strip and toolbar. Query
     // its actual inner dimensions instead of estimating the occupied space.
     const size = sizeBoard(
@@ -300,21 +391,24 @@ export class Board {
     this.applyView();
   }
 
-  private borderTolerance(): number {
+  private borderTolerance(pointerType = this.downPointerType): number {
     const scale = this.logicalWidth > 0
       ? this.canvas.getBoundingClientRect().width /
         (this.rotation === 90 || this.rotation === 270 ? this.logicalHeight : this.logicalWidth) : 1;
-    return Math.min(this.cell * 0.24, 11 / Math.max(0.1, scale));
+    const isMouse = pointerType !== '' && pointerType !== 'touch';
+    const frac = isMouse ? 0.18 : 0.24;
+    const px = isMouse ? 8 : 11;
+    return Math.min(this.cell * frac, px / Math.max(0.1, scale));
   }
 
-  private hit(px: number, py: number): Hit | null {
+  private hit(px: number, py: number, pointerType = ''): Hit | null {
     const g = this.grid!;
     const x = Math.floor((px - this.pad) / this.cell);
     const y = Math.floor((py - this.pad) / this.cell);
     if (x < 0 || y < 0 || x >= g.w || y >= g.h) return null;
     const c = y * g.w + x;
     if (!g.active[c]) return null;
-    const edge = nearestBorder(g, this.pad, this.cell, [px, py], this.borderTolerance());
+    const edge = nearestBorder(g, this.pad, this.cell, [px, py], this.borderTolerance(pointerType), null, 0.14);
     return edge >= 0 ? { cell: c, zone: 'band', edge } : { cell: c, zone: 'inner', edge: -1 };
   }
 
@@ -328,41 +422,155 @@ export class Board {
 
   // -- gestures ----------------------------------------------------------------
 
+  private safeSetPointerCapture(pointerId: number): boolean {
+    try {
+      if (!this.viewport.hasPointerCapture(pointerId)) this.viewport.setPointerCapture(pointerId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private safeReleasePointerCapture(pointerId: number): void {
+    try {
+      if (this.viewport.hasPointerCapture(pointerId)) this.viewport.releasePointerCapture(pointerId);
+    } catch { /* Pointer may already have been released or cancelled. */ }
+  }
+
+  private updateCtrlArea(): void {
+    if (!this.ps || !this.grid || this.reveal || this.pointerId !== -1 || !this.hoverClientPos || document.querySelector('dialog[open]')) {
+      this.clearCtrlArea();
+      return;
+    }
+    const [px, py] = pointOnRotatedBoard(
+      this.hoverClientPos[0], this.hoverClientPos[1],
+      this.canvas.getBoundingClientRect(),
+      this.logicalWidth, this.logicalHeight, this.rotation,
+    );
+    const x = Math.floor((px - this.pad) / this.cell);
+    const y = Math.floor((py - this.pad) / this.cell);
+    if (x < 0 || y < 0 || x >= this.grid.w || y >= this.grid.h) {
+      if (this.areaCells) {
+        this.ctrlInspectCell = -1;
+        this.areaCells = null;
+        this.cb.onArea(null);
+        this.requestDraw();
+      }
+      return;
+    }
+    const c = y * this.grid.w + x;
+    if (!this.grid.active[c]) {
+      if (this.areaCells) {
+        this.ctrlInspectCell = -1;
+        this.areaCells = null;
+        this.cb.onArea(null);
+        this.requestDraw();
+      }
+      return;
+    }
+    if (this.ctrlInspectCell === c && this.areaCells !== null) return;
+    const { count, cells } = this.ps.areaOf(c);
+    this.ctrlInspectCell = c;
+    this.areaCells = cells;
+    this.cb.onArea({ cell: c, count });
+    this.requestDraw();
+  }
+
+  private clearCtrlArea(): void {
+    this.ctrlInspecting = false;
+    this.ctrlInspectCell = -1;
+    if (this.areaCells) {
+      this.areaCells = null;
+      this.cb.onArea(null);
+      this.requestDraw();
+    }
+  }
+
+  /** Abort any active pointer drag/pinch cleanly before external mutations (undo, clear, etc.). */
+  cancelInteraction(): void {
+    this.cancelLongPress();
+    if (this.pointerId !== -1) this.safeReleasePointerCapture(this.pointerId);
+    for (const id of this.touchPoints.keys()) this.safeReleasePointerCapture(id);
+    this.touchPoints.clear();
+    this.pinch = null;
+    this.blockPainting = false;
+    this.lastErase = null;
+    this.gesture = 'none';
+    this.dragMode = null;
+    this.brush = 0;
+    this.ctrlInspecting = false;
+    this.ctrlInspectCell = -1;
+    if (this.areaCells) {
+      this.areaCells = null;
+      this.cb.onArea(null);
+    }
+    this.pointerId = -1;
+    this.downHit = null;
+    this.downBoardPos = null;
+    this.lastBoardPos = null;
+    this.wallAxis = null;
+    this.wallTurnOrigin = null;
+    this.strokeEdges.clear();
+    this.haptics.end(false);
+    this.changed = false;
+    this.requestDraw();
+  }
+
   private onDown(e: PointerEvent): void {
     if (!this.ps || this.reveal || isBoardViewportControl(e.target)) return;
     if (e.pointerType === 'touch') {
       // A third finger must not replace either of the two tracked fingers.
       if (this.touchPoints.size >= 2) return;
+      if (!this.safeSetPointerCapture(e.pointerId)) return;
       this.touchPoints.set(e.pointerId, [e.clientX, e.clientY]);
-      this.viewport.setPointerCapture(e.pointerId);
       if (this.touchPoints.size === 2) {
         e.preventDefault();
         this.beginPinch();
         return;
       }
+    } else if (e.button !== 0 && e.button !== 2) {
+      return;
     }
     if (this.blockPainting || this.pointerId !== -1) return;
     const p = this.pos(e);
-    const hit = this.hit(...p);
+    const hit = this.hit(p[0], p[1], e.pointerType);
     if (!hit) return;
     e.preventDefault();
+    if (this.ctrlInspecting) this.clearCtrlArea();
+    const isMouse = e.pointerType !== 'touch';
+    const isRight = isMouse && e.button === 2;
     this.pointerId = e.pointerId;
-    if (!this.viewport.hasPointerCapture(e.pointerId)) this.viewport.setPointerCapture(e.pointerId);
+    this.downButton = e.button;
+    this.downPointerType = e.pointerType;
+    this.downShift = isMouse && !isRight && e.shiftKey;
+    this.safeSetPointerCapture(e.pointerId);
     this.haptics.begin();
     this.downClientPos = [e.clientX, e.clientY];
+    this.downBoardPos = p;
     this.downHit = hit;
     this.moved = false;
     this.changed = false;
     this.gesture = 'none';
     this.dragMode = null;
     this.lastBoardPos = p;
+    this.wallAxis = null;
+    this.wallTurnOrigin = null;
     this.strokeEdges.clear();
-    this.strokeWallValue = this.eraser || (hit.edge >= 0 && this.ps.edge[hit.edge] === WALL) ? NONE : WALL;
-    this.hint = null;
+    // Left click & touch toggle borders (add on empty edge, delete on existing wall);
+    // right click deletes borders only.
+    this.strokeWallValue = isRight
+      ? NONE
+      : (hit.edge >= 0 && this.ps.edge[hit.edge] === WALL ? NONE : WALL);
+    if (this.hint !== null) {
+      this.hint = null;
+      this.cb.onHintClear?.();
+      this.requestDraw();
+    }
     const ps = this.ps;
     // Nothing is changed yet: a wall waits for release, paint waits for a tap or a move.
-    this.brush = this.eraser ? 0 : ps.paint[hit.cell];
-    if (hit.zone === 'band' || this.eraser) return;
+    this.brush = isRight ? 0 : ps.paint[hit.cell];
+    // Touch keeps long-press area inspection; desktop uses Hold Ctrl instead.
+    if (isMouse || hit.zone === 'band' || isRight) return;
     this.startLongPress(() => {
       const { count, cells } = ps.areaOf(hit.cell);
       this.areaCells = cells;
@@ -372,7 +580,27 @@ export class Board {
     });
   }
 
+  private applyWallEdge(edge: number): void {
+    const ps = this.ps;
+    if (!ps || edge < 0 || this.strokeEdges.has(edge)) return;
+    this.strokeEdges.add(edge);
+    if (!ps.fixed[edge] && ps.edge[edge] !== this.strokeWallValue) {
+      this.change(() => ps.setEdge(edge, this.strokeWallValue));
+    }
+  }
+
   private onMove(e: PointerEvent): void {
+    if (e.pointerType !== 'touch') {
+      this.hoverClientPos = [e.clientX, e.clientY];
+      if (this.pointerId === -1) {
+        if (e.ctrlKey) {
+          this.ctrlInspecting = true;
+          this.updateCtrlArea();
+        } else if (this.ctrlInspecting) {
+          this.clearCtrlArea();
+        }
+      }
+    }
     if (this.touchPoints.has(e.pointerId)) {
       this.touchPoints.set(e.pointerId, [e.clientX, e.clientY]);
       if (this.pinch) {
@@ -382,6 +610,13 @@ export class Board {
       }
     }
     if (this.blockPainting || !this.ps || e.pointerId !== this.pointerId) return;
+    if (e.pointerType !== 'touch') {
+      const expectedMask = this.downButton === 2 ? 2 : 1;
+      if ((e.buttons & expectedMask) === 0) {
+        this.releasePointer(e, false);
+        return;
+      }
+    }
     const p = this.pos(e);
     if (!this.moved && Math.hypot(e.clientX - this.downClientPos[0], e.clientY - this.downClientPos[1]) > MOVE_SLOP) {
       this.moved = true;
@@ -391,31 +626,119 @@ export class Board {
     const ps = this.ps;
     const start = this.downHit!;
     const from = this.lastBoardPos ?? this.pos(e);
+    const isMouse = this.downPointerType !== 'touch';
+    const isRight = isMouse && this.downButton === 2;
+    const tol = this.borderTolerance();
+    // Require the pointer to enter the inner 50% of an edge segment before
+    // adding/deleting it during a sweep so slight overshoot onto an adjacent
+    // block never alters an unwanted border.
+    const STROKE_EDGE_MARGIN = 0.25;
+
     if (this.gesture === 'none') {
-      // An intentional line drag must begin on a boundary and remain near it.
-      // A stroke moving away from the edge still paints as before.
-      const verticalEdge = start.edge >= 0 &&
-        ps.grid.edgeB[start.edge] === ps.grid.edgeA[start.edge] + 1;
-      const dx = Math.abs(p[0] - from[0]), dy = Math.abs(p[1] - from[1]);
-      const followsStart = verticalEdge ? dy >= dx : dx >= dy;
-      const alongBorder = start.zone === 'band' && followsStart &&
-        nearestBorder(ps.grid, this.pad, this.cell, p, this.borderTolerance(),
-          verticalEdge ? 'vertical' : 'horizontal') >= 0;
-      this.gesture = alongBorder ? 'wall' : 'paint';
+      const startPos = this.downBoardPos ?? from;
+      const dx = Math.abs(p[0] - startPos[0]);
+      const dy = Math.abs(p[1] - startPos[1]);
+      const dragAxis: StrokeAxis = dx >= dy ? 'horizontal' : 'vertical';
+      const startAxisEdge = nearestBorder(ps.grid, this.pad, this.cell, startPos, tol, dragAxis);
+      const curAxisEdge = nearestBorder(ps.grid, this.pad, this.cell, p, tol, dragAxis);
+      // An intentional line drag must begin on a boundary and travel along that boundary axis.
+      // For right-drag on a painted cell, only lock into border-delete mode if there is actually
+      // a removable player wall on that border; otherwise erase the painted tile underneath.
+      const alongBorder = start.zone === 'band' && startAxisEdge >= 0 && curAxisEdge >= 0;
+      const hasStartWall = startAxisEdge >= 0 && !ps.fixed[startAxisEdge] && ps.edge[startAxisEdge] === WALL;
+      const hasCurWall = curAxisEdge >= 0 && !ps.fixed[curAxisEdge] && ps.edge[curAxisEdge] === WALL;
+      const rightBorderSweep = isRight && (
+        hasStartWall
+        || (!ps.paint[start.cell] && (alongBorder || (startAxisEdge >= 0 && hasCurWall)))
+      );
+      this.gesture = (!isRight && alongBorder) || rightBorderSweep ? 'wall' : 'paint';
+      if (this.gesture === 'wall') {
+        const anchorEdge = startAxisEdge >= 0 ? startAxisEdge : curAxisEdge >= 0 ? curAxisEdge : start.edge;
+        if (anchorEdge >= 0) {
+          // Determine add vs delete from the actual edge along the drag axis (not a perpendicular corner edge).
+          if (!isRight) {
+            this.strokeWallValue = ps.edge[anchorEdge] === WALL ? NONE : WALL;
+          }
+          const info = borderEdgeCoord(ps.grid, this.pad, this.cell, anchorEdge);
+          this.wallAxis = info.axis;
+          this.wallLineCoord = info.coord;
+          this.wallTurnOrigin = startPos;
+          // Ensure a border drag starting near a corner (0.14..0.25) never skips its anchor edge.
+          if (startAxisEdge >= 0) this.applyWallEdge(anchorEdge);
+          const initialEdges = borderEdgesOnStroke(ps.grid, this.pad, this.cell, startPos, p, tol, this.wallAxis, STROKE_EDGE_MARGIN);
+          for (const edge of initialEdges) {
+            const eInfo = borderEdgeCoord(ps.grid, this.pad, this.cell, edge);
+            if (Math.abs(eInfo.coord - this.wallLineCoord) <= 1) this.applyWallEdge(edge);
+          }
+        }
+        this.lastBoardPos = p;
+        return;
+      }
       if (this.gesture === 'paint') {
-        if (this.eraser) {
+        if (isRight) {
           if (ps.paint[start.cell]) this.change(() => ps.erasePaint(start.cell));
         } else if (!this.brush) {
-          this.change(() => { this.brush = ps.newRegion(start.cell); });
+          this.change(() => { this.brush = ps.newRegion(start.cell, this.selectedHue ?? undefined); });
         }
       }
     }
     if (this.gesture === 'wall') {
-      for (const edge of borderEdgesOnStroke(ps.grid, this.pad, this.cell, from, p, this.borderTolerance())) {
-        if (this.strokeEdges.has(edge)) continue;
-        this.strokeEdges.add(edge);
-        if (!ps.fixed[edge] && ps.edge[edge] !== this.strokeWallValue) {
-          this.change(() => ps.setEdge(edge, this.strokeWallValue));
+      if (!this.wallAxis) {
+        const dx = Math.abs(p[0] - from[0]);
+        const dy = Math.abs(p[1] - from[1]);
+        const axis: StrokeAxis = dx >= dy ? 'horizontal' : 'vertical';
+        const hitEdge = nearestBorder(ps.grid, this.pad, this.cell, p, tol, axis, STROKE_EDGE_MARGIN);
+        if (hitEdge >= 0) {
+          if (!isRight) {
+            this.strokeWallValue = ps.edge[hitEdge] === WALL ? NONE : WALL;
+          }
+          const info = borderEdgeCoord(ps.grid, this.pad, this.cell, hitEdge);
+          this.wallAxis = info.axis;
+          this.wallLineCoord = info.coord;
+          this.wallTurnOrigin = p;
+          this.applyWallEdge(hitEdge);
+        }
+        this.lastBoardPos = p;
+        return;
+      }
+      const perpDist = this.wallAxis === 'horizontal'
+        ? Math.abs(p[1] - this.wallLineCoord)
+        : Math.abs(p[0] - this.wallLineCoord);
+      const turnOrigin = this.wallTurnOrigin ?? from;
+      const alongDelta = this.wallAxis === 'horizontal'
+        ? Math.abs(p[0] - turnOrigin[0])
+        : Math.abs(p[1] - turnOrigin[1]);
+      const perpDelta = this.wallAxis === 'horizontal'
+        ? Math.abs(p[1] - turnOrigin[1])
+        : Math.abs(p[0] - turnOrigin[0]);
+      const stayBand = tol;
+      const turnThreshold = Math.max(this.cell * 0.34, tol * 1.6);
+      if (perpDist <= stayBand) {
+        this.wallTurnOrigin = p;
+        for (const edge of borderEdgesOnStroke(ps.grid, this.pad, this.cell, from, p, tol, this.wallAxis, STROKE_EDGE_MARGIN)) {
+          const eInfo = borderEdgeCoord(ps.grid, this.pad, this.cell, edge);
+          if (Math.abs(eInfo.coord - this.wallLineCoord) <= 1) this.applyWallEdge(edge);
+        }
+      } else if (perpDist >= turnThreshold && perpDelta > alongDelta * 1.4) {
+        const nextAxis: StrokeAxis = this.wallAxis === 'horizontal' ? 'vertical' : 'horizontal';
+        const turnEdge = nearestBorder(ps.grid, this.pad, this.cell, p, tol, nextAxis, STROKE_EDGE_MARGIN);
+        if (turnEdge >= 0) {
+          const info = borderEdgeCoord(ps.grid, this.pad, this.cell, turnEdge);
+          this.wallAxis = info.axis;
+          this.wallLineCoord = info.coord;
+          this.wallTurnOrigin = p;
+          for (const edge of borderEdgesOnStroke(ps.grid, this.pad, this.cell, turnOrigin, p, tol, this.wallAxis, STROKE_EDGE_MARGIN)) {
+            const eInfo = borderEdgeCoord(ps.grid, this.pad, this.cell, edge);
+            if (Math.abs(eInfo.coord - this.wallLineCoord) <= 1) this.applyWallEdge(edge);
+          }
+        }
+      } else if (perpDist >= this.cell * 0.72) {
+        const parallelEdge = nearestBorder(ps.grid, this.pad, this.cell, p, tol, this.wallAxis, STROKE_EDGE_MARGIN);
+        if (parallelEdge >= 0) {
+          const info = borderEdgeCoord(ps.grid, this.pad, this.cell, parallelEdge);
+          this.wallLineCoord = info.coord;
+          this.wallTurnOrigin = p;
+          this.applyWallEdge(parallelEdge);
         }
       }
       this.lastBoardPos = p;
@@ -423,7 +746,7 @@ export class Board {
     }
     // Replay all intermediate cells (fast or coalesced touch events may skip many).
     for (const cell of paintCellsOnStroke(ps.grid, this.pad, this.cell, from, p)) {
-      if (this.eraser) {
+      if (isRight) {
         if (ps.paint[cell]) this.change(() => ps.erasePaint(cell));
         continue;
       }
@@ -437,7 +760,7 @@ export class Board {
       if (this.dragMode === 'erase') {
         if (ps.paint[cell]) this.change(() => ps.erasePaint(cell));
       } else if (ps.canExtend(cell, this.brush)) {
-        this.change(() => ps.extend(cell, this.brush));
+        this.change(() => ps.extend(cell, this.brush, this.selectedHue !== null));
       }
     }
     this.lastBoardPos = p;
@@ -453,7 +776,7 @@ export class Board {
 
   private releasePointer(e: PointerEvent, allowTap: boolean): void {
     this.touchPoints.delete(e.pointerId);
-    if (this.viewport.hasPointerCapture(e.pointerId)) this.viewport.releasePointerCapture(e.pointerId);
+    this.safeReleasePointerCapture(e.pointerId);
     if (this.blockPainting) {
       if (this.touchPoints.size < 2) this.pinch = null;
       if (this.touchPoints.size === 0) this.blockPainting = false;
@@ -473,32 +796,76 @@ export class Board {
       this.haptics.end(false);
       return;
     }
+    const isMouse = this.downPointerType !== 'touch';
+    const isRight = isMouse && this.downButton === 2;
+    const isShift = this.downShift;
+    this.downShift = false;
     const tap = allowTap && !this.moved && this.gesture === 'none';
     const now = performance.now();
-    const doubleTap = tap && hit.zone === 'inner' && this.lastErase !== null && this.lastErase.cell === hit.cell && now - this.lastErase.at < DOUBLE_TAP_MS;
+    // Touch keeps double-tap region bordering; desktop uses Shift + Left-click.
+    const doubleTap = !isMouse && !isRight && tap && hit.zone === 'inner'
+      && this.lastErase !== null
+      && this.lastErase.cell === hit.cell
+      && this.lastErase.rev === ps.revision
+      && now - this.lastErase.at < DOUBLE_TAP_MS;
     this.lastErase = null;
     if (doubleTap) {
       // Second tap on the cell the first tap cleared: take the erase back and
-      // wall the region instead (the original's Shift+click).
-      ps.undo();
+      // wall the region instead.
+      ps.discardLastChange();
       const id = ps.paint[hit.cell];
-      if (id) this.change(() => ps.wallAround(id));
-      else this.changed = true;
-    } else if (tap && hit.zone === 'band') {
-      // walls toggle on release only, so a drag that began near a border paints instead
-      if (!ps.fixed[hit.edge]) this.change(() => ps.toggleWall(hit.edge));
+      if (id) {
+        const hasUnfixedBorder = ps.regionCells(id).some((c) => {
+          const es = ps.grid.adjEdge[c];
+          for (let i = 0; i < es.length; i++) {
+            if (ps.paint[ps.grid.adj[c][i]] !== id && !ps.fixed[es[i]]) return true;
+          }
+          return false;
+        });
+        if (hasUnfixedBorder) this.change(() => ps.wallAround(id));
+        else this.changed = true;
+      } else this.changed = true;
+    } else if (tap && isShift && ps.paint[hit.cell]) {
+      // Shift + Left-click on a painted cell borders (or unborders) its whole region.
+      const id = ps.paint[hit.cell];
+      const hasUnfixedBorder = ps.regionCells(id).some((c) => {
+        const es = ps.grid.adjEdge[c];
+        for (let i = 0; i < es.length; i++) {
+          if (ps.paint[ps.grid.adj[c][i]] !== id && !ps.fixed[es[i]]) return true;
+        }
+        return false;
+      });
+      if (hasUnfixedBorder) this.change(() => ps.wallAround(id));
+    } else if (tap && hit.zone === 'band' && (!isRight || (!ps.fixed[hit.edge] && ps.edge[hit.edge] === WALL))) {
+      // Left click & touch toggle a border; right click deletes an existing player border
+      // (if no player border exists on that edge, fall through to erase the painted tile).
+      if (!ps.fixed[hit.edge]) {
+        if (isRight) {
+          this.change(() => ps.setEdge(hit.edge, NONE));
+        } else {
+          this.change(() => ps.toggleWall(hit.edge));
+        }
+      }
     } else if (tap && ps.paint[hit.cell]) {
-      // a plain tap on a painted cell erases it (in eraser mode too)
-      this.change(() => ps.erasePaint(hit.cell));
-      this.lastErase = { cell: hit.cell, at: now };
-    } else if (tap && !this.eraser) {
-      this.change(() => ps.newRegion(hit.cell));
+      const regionId = ps.paint[hit.cell];
+      if (!isRight && this.selectedHue !== null && ps.hue[regionId] !== this.selectedHue) {
+        this.change(() => ps.recolorRegion(regionId, this.selectedHue!));
+      } else {
+        // a plain tap/right-click on a painted cell erases it
+        this.change(() => ps.erasePaint(hit.cell));
+        if (!isMouse && !isRight) this.lastErase = { cell: hit.cell, at: now, rev: ps.revision };
+      }
+    } else if (tap && !isRight) {
+      this.change(() => ps.newRegion(hit.cell, this.selectedHue ?? undefined));
     }
     this.haptics.end(allowTap && this.changed);
     if (this.changed) this.cb.onChange();
     this.changed = false;
     this.downHit = null;
+    this.downBoardPos = null;
     this.lastBoardPos = null;
+    this.wallAxis = null;
+    this.wallTurnOrigin = null;
     this.strokeEdges.clear();
     this.requestDraw();
   }
@@ -512,7 +879,10 @@ export class Board {
     }
     this.pointerId = -1;
     this.downHit = null;
+    this.downBoardPos = null;
     this.lastBoardPos = null;
+    this.wallAxis = null;
+    this.wallTurnOrigin = null;
     this.strokeEdges.clear();
     this.haptics.end(false);
     if (this.changed) this.cb.onChange();
@@ -575,6 +945,16 @@ export class Board {
     this.complete = done;
     this.canvas.classList.toggle('lit', done);
     this.wrap.classList.toggle('lit', done);
+    if (prefersReducedMotion()) {
+      if (this.anim !== null) {
+        cancelAnimationFrame(this.anim);
+        this.anim = null;
+      }
+      this.lit = done ? 1 : 0;
+      this.litFrom = this.lit;
+      this.draw();
+      return;
+    }
     this.litFrom = this.lit;
     this.litT0 = performance.now();
     this.litDur = done ? 1100 : 350;
@@ -590,7 +970,7 @@ export class Board {
     // the play of light is slow: half the frame rate is plenty once the ramp is over
     const more = completionAnimationActive(
       now, this.litT0, this.litDur, this.shineT0,
-      this.complete, REDUCED_MOTION, this.reveal !== null,
+      this.complete, prefersReducedMotion(), this.reveal !== null,
     );
     // Paint at most ~30 FPS during the short transition; always draw its final frame.
     if (now - this.now >= COMPLETION_FRAME_MS || !more) {
@@ -690,8 +1070,14 @@ export class Board {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
     ctx.restore();
-    if (!this.hatch) this.hatch = makeHatch(ctx);
-    const grain = this.grainCache.get(ctx, getTheme(), window.devicePixelRatio || 1, s);
+    const theme = getTheme();
+    const dpr = window.devicePixelRatio || 1;
+    const nextHatchKey = `${theme}:${dpr}`;
+    if (!this.hatch || this.hatchKey !== nextHatchKey) {
+      this.hatch = makeHatch(ctx, theme, dpr);
+      this.hatchKey = nextHatchKey;
+    }
+    const grain = this.grainCache.get(ctx, theme, dpr, s);
     const cellX = (c: number) => pad + (c % g.w) * s;
     const cellY = (c: number) => pad + Math.floor(c / g.w) * s;
 
@@ -783,6 +1169,7 @@ export class Board {
       ctx.strokeStyle = palette.undecided;
       ctx.globalAlpha = 1 - lit;
       ctx.lineWidth = 1;
+      ctx.lineCap = 'butt';
       const dashes = s >= 56 ? 8 : s >= 40 ? 7 : 6;
       const unit = s / (dashes * 2 - 1);
       ctx.setLineDash([unit, unit]);
@@ -798,69 +1185,95 @@ export class Board {
       ctx.setLineDash([]);
     }
 
+    // Hint stage-1 tint underneath clues so clue ink stays legible.
+    if (this.hint?.kind === 'step') {
+      const h = this.hint;
+      ctx.fillStyle = theme === 'dark' ? 'rgba(251,191,36,0.28)' : 'rgba(255,196,0,0.34)';
+      for (const c of h.region) ctx.fillRect(cellX(c), cellY(c), s, s);
+      if (this.hintStage >= 2 && h.value !== 'wall' && h.focus >= 0) {
+        ctx.fillRect(cellX(h.focus), cellY(h.focus), s, s);
+      }
+    }
+
     // clues, etched into the glass (they fade once the window is done)
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.globalAlpha = 1 - 0.6 * lit;
-    const clueFont = `600 ${Math.round(s * 0.42)}px ${CLUE_FONT}`;
+    const clueFont = `700 ${Math.round(s * 0.44)}px ${CLUE_FONT}`;
     for (const clue of p.clues) {
       if (clue.type === 'areaNumber') this.text(String(clue.value), clue.cell, clueFont);
-      else if (clue.type === 'rose') for (const sym of clue.symbols) this.text(ROSE_GLYPHS[sym.symbol] ?? String(sym.symbol), sym.cell, `${Math.round(s * 0.42)}px sans-serif`);
+      else if (clue.type === 'rose') for (const sym of clue.symbols) this.roseTile(sym.symbol, sym.cell);
       else if (clue.type === 'polyomino') this.miniShape(clue.shape, clue.cell);
-      else if (clue.type === 'palisade' || clue.type === 'fenceShape') this.palisadeTile(clue.sides, clue.cell);
+      else if (clue.type === 'palisade') this.palisadeTile(clue.sides, clue.cell, false);
+      else if (clue.type === 'fenceShape') this.fenceDiamond(canonicalFenceSides(clue.sides), clue.cell);
       else if (clue.type === 'compass') {
-        const label = [['↑', clue.up], ['↓', clue.down], ['←', clue.left], ['→', clue.right]]
-          .filter(([, n]) => Number(n) >= 0).map(([dir, n]) => `${dir}${n}`).join(' ');
-        this.text(label || '✧', clue.cell, `600 ${Math.round(s * 0.18)}px sans-serif`);
+        const dirs = [clue.up, clue.right, clue.down, clue.left];
+        const shift = (this.rotation / 90) & 3;
+        const [up, right, down, left] = [0, 1, 2, 3].map((d) => dirs[(d - shift + 4) & 3]);
+        this.compassTile(clue.cell, up, right, down, left);
       }
     }
     ctx.globalAlpha = 1;
     if (lit > 0 && this.complete) this.drawShine();
 
-    // hint
+    // hint outlines (drawn with a contrasting under-stroke so they remain clear on Amber/Orange/Ruby panes)
     if (this.hint?.kind === 'step') {
       const h = this.hint;
-      // stage 1: tint the region the reasoning is about
-      ctx.fillStyle = 'rgba(255,196,0,0.4)';
-      for (const c of h.region) ctx.fillRect(cellX(c), cellY(c), s, s);
       if (this.hintStage >= 2) {
         if (h.value === 'wall') {
           const [x1, y1, x2, y2] = this.edgeSegment(h.edge);
-          ctx.strokeStyle = '#f59e0b';
-          ctx.lineWidth = 7;
           ctx.lineCap = 'round';
+          ctx.strokeStyle = 'rgba(20,16,12,0.75)';
+          ctx.lineWidth = 9.5;
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+          ctx.strokeStyle = '#fbbf24';
+          ctx.lineWidth = 6;
           ctx.beginPath();
           ctx.moveTo(x1, y1);
           ctx.lineTo(x2, y2);
           ctx.stroke();
         } else if (h.focus >= 0) {
-          // the cell to add: outlined, with an arrow-ish dash on the shared edge
           const fx = cellX(h.focus);
           const fy = cellY(h.focus);
-          ctx.fillStyle = 'rgba(255,196,0,0.4)';
-          ctx.fillRect(fx, fy, s, s);
-          ctx.strokeStyle = '#d97706';
-          ctx.lineWidth = 3;
+          ctx.lineCap = 'butt';
           ctx.setLineDash([5, 4]);
+          ctx.strokeStyle = 'rgba(20,16,12,0.75)';
+          ctx.lineWidth = 5;
+          ctx.strokeRect(fx + 3, fy + 3, s - 6, s - 6);
+          ctx.strokeStyle = '#fbbf24';
+          ctx.lineWidth = 2.6;
           ctx.strokeRect(fx + 3, fy + 3, s - 6, s - 6);
           ctx.setLineDash([]);
         }
       }
     } else if (this.hint?.kind === 'mistake') {
       const m = this.hint;
-      ctx.strokeStyle = '#dc2626';
-      ctx.lineWidth = 3;
+      ctx.lineCap = 'butt';
       ctx.setLineDash([5, 4]);
-      for (const c of m.cells) ctx.strokeRect(cellX(c) + 3, cellY(c) + 3, s - 6, s - 6);
+      for (const c of m.cells) {
+        const rx = cellX(c) + 3;
+        const ry = cellY(c) + 3;
+        ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+        ctx.lineWidth = 5;
+        ctx.strokeRect(rx, ry, s - 6, s - 6);
+        ctx.strokeStyle = '#dc2626';
+        ctx.lineWidth = 2.6;
+        ctx.strokeRect(rx, ry, s - 6, s - 6);
+      }
       ctx.setLineDash([]);
       // a wrong wall is recoloured in the wall pass below
     }
 
     // -- leading -----------------------------------------------------------------
-    // Fixed walls and the frame are the lead came of the window. The player's
-    // borders are a graphite sketch until the window is done, then they become lead too.
+    // Fixed walls and the frame are thick lead came. Player-drawn
+    // borders are thin lines until the window is done, then they become lead too.
     const lead: [number, number, number, number][] = [];
-    const leadW = 5 + 1.5 * lit;
+    const baseLeadW = Math.min(7.5, Math.max(4.5, s * 0.14));
+    const leadW = baseLeadW + 1.5 * lit;
+    const playerW = 2.2;
     // Corners touched by lead (fixed walls, even a bad one still drawn thick, and the
     // frame) are collected first: a player-drawn wall needs a bigger gap there to clear
     // the lead's own thickness, or the gap just reads as "swallowed" by the black line.
@@ -917,8 +1330,8 @@ export class Board {
           sx2 -= g2;
         }
       }
-      ctx.strokeStyle = bad ? '#7f1d1d' : wrong ? '#dc2626' : lit > 0 ? mix(palette.playerWall, palette.lead, lit) : palette.playerWall;
-      ctx.lineWidth = fixed ? 5 : wrong ? 7 : 3 + (leadW - 3) * lit;
+      ctx.strokeStyle = bad ? (theme === 'dark' ? '#f87171' : '#7f1d1d') : wrong ? '#ef4444' : lit > 0 ? mix(palette.playerWall, palette.initialWall, lit) : palette.playerWall;
+      ctx.lineWidth = fixed ? baseLeadW : wrong ? Math.min(7, baseLeadW) : playerW + (leadW - playerW) * lit;
       ctx.lineCap = fixed || lit > 0.5 ? 'square' : 'round';
       ctx.beginPath();
       ctx.moveTo(sx1, sy1);
@@ -934,113 +1347,165 @@ export class Board {
     }
     this.strokeLead(lead, leadW);
 
-    // edge markers (gemini / delta / inequality / difference), like small solder tags on the leading
+    // edge markers styled after The Artisan of Glimmith:
+    //   gemini     = white square with black ♊
+    //   delta      = black square with upright white Δ
+    //   inequality = white circle with dark chevron
+    //   difference = white diamond with dark number
+    ctx.globalAlpha = 1 - 0.6 * lit;
+    const lightBadgeFill = '#fbf7ef';
+    const lightBadgeStroke = '#2b2420';
+    const lightBadgeInk = '#191512';
+    const darkBadgeFill = '#1b1817';
+    const darkBadgeStroke = '#e7dfd1';
+    const darkBadgeInk = '#fbf7ef';
     for (const clue of p.clues) {
       if (clue.type !== 'gemini' && clue.type !== 'delta' && clue.type !== 'inequality' && clue.type !== 'difference') continue;
       const e = edgeBetween(g, clue.edge.a, clue.edge.b);
       const [x1, y1, x2, y2] = this.edgeSegment(e);
       const mx = (x1 + x2) / 2;
       const my = (y1 + y2) / 2;
-      const r = s * 0.17;
-      ctx.fillStyle = palette.markerFill;
-      ctx.strokeStyle = palette.markerOutline;
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.arc(mx, my, r, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
+      const r = s * 0.175;
       if (clue.type === 'difference') {
-        ctx.fillStyle = palette.markerInk;
-        ctx.font = `700 ${Math.round(r * 1.45)}px ${CLUE_FONT}`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(String(clue.value), mx, my + r * 0.08);
+        const dr = Math.max(7.2, s * 0.2);
+        const text = String(clue.value);
+        ctx.fillStyle = lightBadgeFill;
+        ctx.strokeStyle = lightBadgeStroke;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(mx, my - dr);
+        ctx.lineTo(mx + dr, my);
+        ctx.lineTo(mx, my + dr);
+        ctx.lineTo(mx - dr, my);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        this.drawUpright(mx, my, () => {
+          ctx.fillStyle = lightBadgeInk;
+          const fontPx = Math.max(7.5, Math.round(dr * (text.length > 1 ? 0.8 : 1.05)));
+          ctx.font = `700 ${fontPx}px ${CLUE_FONT}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(text, mx, my + dr * 0.05);
+        });
         continue;
       }
-      // The glyph is drawn as strokes, not text: a font's "=" sits on its math
-      // axis, which lands above the circle's centre and differs per platform.
-      ctx.lineWidth = Math.max(1.2, r * 0.22);
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.beginPath();
-      const half = r * 0.5;
       if (clue.type === 'inequality') {
+        ctx.fillStyle = lightBadgeFill;
+        ctx.strokeStyle = lightBadgeStroke;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(mx, my, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.strokeStyle = lightBadgeInk;
+        ctx.lineWidth = Math.max(1.5, r * 0.22);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        // Symmetric around (mx, my) so the chevron sits dead-center inside the circle.
+        const halfAxis = r * 0.36;
+        const halfCross = r * 0.44;
+        ctx.beginPath();
         // a chevron whose open side faces the larger region: the marked edge is
         // vertical (cells left/right) or horizontal (cells above/below)
         const larger = clue.larger === 'a' ? clue.edge.a : clue.edge.b;
         const vertical = x1 === x2;
         const toward = vertical ? (larger % g.w < (larger === clue.edge.a ? clue.edge.b : clue.edge.a) % g.w ? -1 : 1) : larger < (larger === clue.edge.a ? clue.edge.b : clue.edge.a) ? -1 : 1;
         // the point of the chevron lies on the smaller side
-        const tip = half * 0.9;
         if (vertical) {
-          ctx.moveTo(mx + toward * tip, my - half);
-          ctx.lineTo(mx - toward * tip * 0.55, my);
-          ctx.lineTo(mx + toward * tip, my + half);
+          ctx.moveTo(mx + toward * halfAxis, my - halfCross);
+          ctx.lineTo(mx - toward * halfAxis, my);
+          ctx.lineTo(mx + toward * halfAxis, my + halfCross);
         } else {
-          ctx.moveTo(mx - half, my + toward * tip);
-          ctx.lineTo(mx, my - toward * tip * 0.55);
-          ctx.lineTo(mx + half, my + toward * tip);
+          ctx.moveTo(mx - halfCross, my + toward * halfAxis);
+          ctx.lineTo(mx, my - toward * halfAxis);
+          ctx.lineTo(mx + halfCross, my + toward * halfAxis);
         }
         ctx.stroke();
         continue;
       }
-      const gap = r * 0.26;
-      ctx.moveTo(mx - half, my - gap);
-      ctx.lineTo(mx + half, my - gap);
-      ctx.moveTo(mx - half, my + gap);
-      ctx.lineTo(mx + half, my + gap);
-      if (clue.type === 'delta') {
-        ctx.moveTo(mx + r * 0.32, my - r * 0.62);
-        ctx.lineTo(mx - r * 0.32, my + r * 0.62);
-      }
-      ctx.stroke();
+      // Gemini (white square with ♊) and Delta (black square with upright Δ)
+      const sq = s * 0.165;
+      const rad = Math.min(4, sq * 0.25);
+      this.drawUpright(mx, my, () => {
+        ctx.fillStyle = clue.type === 'gemini' ? lightBadgeFill : darkBadgeFill;
+        ctx.strokeStyle = clue.type === 'gemini' ? lightBadgeStroke : darkBadgeStroke;
+        ctx.lineWidth = 1.4;
+        roundedRect(ctx, mx - sq, my - sq, sq * 2, sq * 2, rad);
+        ctx.fill();
+        ctx.stroke();
+        if (clue.type === 'gemini') {
+          drawGeminiGlyph(ctx, mx, my, sq, lightBadgeInk);
+        } else {
+          drawDeltaGlyph(ctx, mx, my, sq, darkBadgeInk);
+        }
+      });
     }
 
-    // watchtowers: a small dark tower on the vertex with the number of regions it sees
+    // watchtowers: white circle on the vertex with dice dots indicating the region count
     for (const clue of p.clues) {
       if (clue.type !== 'watchtower') continue;
       const cx = pad + clue.x * s;
       const cy = pad + clue.y * s;
-      const r = s * 0.16;
-      ctx.fillStyle = palette.towerFill;
-      ctx.strokeStyle = palette.towerOutline;
+      const r = s * 0.19;
+      ctx.fillStyle = lightBadgeFill;
+      ctx.strokeStyle = lightBadgeStroke;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = palette.towerInk;
-      ctx.font = `700 ${Math.round(r * 1.5)}px ${CLUE_FONT}`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(String(clue.count), cx, cy + r * 0.08);
+      this.drawUpright(cx, cy, () => {
+        const dots = WATCHTOWER_DOTS[clue.count];
+        ctx.fillStyle = lightBadgeInk;
+        if (dots) {
+          const dotR = Math.max(1.1, r * 0.17);
+          const spread = r < 7 ? 0.9 : 1;
+          for (const [dx, dy] of dots) {
+            ctx.beginPath();
+            ctx.arc(cx + dx * spread * r, cy + dy * spread * r, dotR, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else {
+          ctx.font = `700 ${Math.round(r * 1.35)}px ${CLUE_FONT}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(String(clue.count), cx, cy + r * 0.06);
+        }
+      });
     }
+    ctx.globalAlpha = 1;
 
     // area counter
     if (this.areaCells && this.areaCells.length) {
+      const areaCount = this.areaCells.length;
       let sx = 0;
       let sy = 0;
       for (const c of this.areaCells) {
         sx += (c % g.w) + 0.5;
         sy += Math.floor(c / g.w) + 0.5;
       }
-      const cx = pad + (sx / this.areaCells.length) * s;
-      const cy = pad + (sy / this.areaCells.length) * s;
+      const cx = pad + (sx / areaCount) * s;
+      const cy = pad + (sy / areaCount) * s;
       ctx.fillStyle = palette.counterFill;
       ctx.beginPath();
       ctx.arc(cx, cy, s * 0.42, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = palette.counterInk;
-      ctx.font = `bold ${Math.round(s * 0.45)}px sans-serif`;
-      ctx.fillText(String(this.areaCells.length), cx, cy + 1);
+      this.drawUpright(cx, cy, () => {
+        ctx.fillStyle = palette.counterInk;
+        const sizeScale = areaCount >= 100 ? 0.34 : 0.45;
+        ctx.font = `bold ${Math.round(s * sizeScale)}px sans-serif`;
+        ctx.fillText(String(areaCount), cx, cy + 1);
+      });
     }
   }
 
-  /** Lead came: a dark bar with a thin light catching its upper-left edge. */
+  /** Lead came: a bar with a thin light catching its upper-left edge. */
   private strokeLead(segs: [number, number, number, number][], w: number): void {
     const ctx = this.ctx;
+    ctx.save();
     ctx.lineCap = 'square';
-    ctx.strokeStyle = palette.lead;
+    ctx.strokeStyle = palette.initialWall;
     ctx.lineWidth = w;
     ctx.beginPath();
     for (const [x1, y1, x2, y2] of segs) {
@@ -1063,7 +1528,22 @@ export class Board {
       }
     }
     ctx.stroke();
-    ctx.lineCap = 'round';
+    ctx.restore();
+  }
+
+  /** Counter-rotate around (cx, cy) so clues keep their upright orientation when the board rotates. */
+  private drawUpright(cx: number, cy: number, fn: () => void): void {
+    if (this.rotation === 0) {
+      fn();
+      return;
+    }
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate((-this.rotation * Math.PI) / 180);
+    ctx.translate(-cx, -cy);
+    fn();
+    ctx.restore();
   }
 
   private text(t: string, cell: number, font: string): void {
@@ -1071,19 +1551,233 @@ export class Board {
     const x = cell % g.w;
     const y = (cell - x) / g.w;
     const ctx = this.ctx;
-    const px = this.pad + (x + 0.5) * this.cell;
-    const py = this.pad + (y + 0.5) * this.cell + 1;
-    ctx.font = font;
-    ctx.lineJoin = 'round';
-    ctx.strokeStyle = palette.inkHalo;
-    ctx.lineWidth = 3;
-    ctx.strokeText(t, px, py);
-    ctx.fillStyle = palette.ink;
-    ctx.fillText(t, px, py);
+    const cx = this.pad + (x + 0.5) * this.cell;
+    const cy = this.pad + (y + 0.5) * this.cell;
+    this.drawUpright(cx, cy, () => {
+      const py = cy + 1;
+      ctx.font = font;
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = palette.inkHalo;
+      ctx.lineWidth = 3;
+      ctx.strokeText(t, cx, py);
+      ctx.fillStyle = palette.ink;
+      ctx.fillText(t, cx, py);
+    });
   }
 
-  /** Palisade tile: a small square whose sides are drawn thick where the cell's sides are borders. */
-  private palisadeTile(sides: number, cell: number): void {
+  /** Rose Window vector shape glyph (consistent optical size and stroke weight across platforms). */
+  private roseTile(symbol: number, cell: number): void {
+    const g = this.grid!;
+    const x = cell % g.w;
+    const y = (cell - x) / g.w;
+    const ctx = this.ctx;
+    const s = this.cell;
+    const cx = this.pad + (x + 0.5) * s;
+    const cy = this.pad + (y + 0.5) * s;
+    const r = s * 0.215;
+    if (symbol < 0 || symbol >= ROSE_GLYPHS.length) {
+      this.text(String(symbol), cell, `700 ${Math.round(s * 0.4)}px ${CLUE_FONT}`);
+      return;
+    }
+    this.drawUpright(cx, cy, () => {
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      const trace = () => {
+        ctx.beginPath();
+        if (symbol === 0) {
+          // ○ Circle
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        } else if (symbol === 1) {
+          // △ Equilateral triangle (optically centred)
+          const topY = cy - r * 1.02;
+          const botY = cy + r * 0.82;
+          const halfW = r * 1.06;
+          ctx.moveTo(cx, topY);
+          ctx.lineTo(cx + halfW, botY);
+          ctx.lineTo(cx - halfW, botY);
+          ctx.closePath();
+        } else if (symbol === 2) {
+          // □ Square
+          const hr = r * 0.88;
+          ctx.rect(cx - hr, cy - hr, hr * 2, hr * 2);
+        } else if (symbol === 3) {
+          // ☆ Five-pointed star
+          const outer = r * 1.12;
+          const inner = r * 0.48;
+          for (let i = 0; i < 10; i++) {
+            const rad = i % 2 === 0 ? outer : inner;
+            const ang = -Math.PI / 2 + (i * Math.PI) / 5;
+            const px = cx + Math.cos(ang) * rad;
+            const py = cy + Math.sin(ang) * rad + r * 0.05;
+            if (i === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.closePath();
+        } else if (symbol === 4) {
+          // ◇ Diamond
+          const dr = r * 1.08;
+          ctx.moveTo(cx, cy - dr);
+          ctx.lineTo(cx + dr * 0.86, cy);
+          ctx.lineTo(cx, cy + dr);
+          ctx.lineTo(cx - dr * 0.86, cy);
+          ctx.closePath();
+        } else {
+          // ♡ Heart
+          const hr = r * 0.96;
+          ctx.moveTo(cx, cy + hr * 0.92);
+          ctx.bezierCurveTo(cx - hr * 1.35, cy + hr * 0.15, cx - hr * 1.15, cy - hr * 0.95, cx, cy - hr * 0.25);
+          ctx.bezierCurveTo(cx + hr * 1.15, cy - hr * 0.95, cx + hr * 1.35, cy + hr * 0.15, cx, cy + hr * 0.92);
+          ctx.closePath();
+        }
+      };
+      const strokeW = Math.max(1.7, s * 0.044);
+      const haloW = strokeW + Math.max(2, s * 0.052);
+      trace();
+      ctx.strokeStyle = palette.inkHalo;
+      ctx.lineWidth = haloW;
+      ctx.stroke();
+      trace();
+      ctx.strokeStyle = palette.ink;
+      ctx.lineWidth = strokeW;
+      ctx.stroke();
+      ctx.restore();
+    });
+  }
+
+  /** Compass clue: diagonal X cross dividing the cell into N/S/W/E directional count quadrants. */
+  private compassTile(cell: number, up: number, right: number, down: number, left: number): void {
+    const g = this.grid!;
+    const x = cell % g.w;
+    const y = (cell - x) / g.w;
+    const ctx = this.ctx;
+    const s = this.cell;
+    const cx = this.pad + (x + 0.5) * s;
+    const cy = this.pad + (y + 0.5) * s;
+    const arm = s * 0.28;
+    const off = s * 0.255;
+    const singleFont = `700 ${Math.max(8, Math.round(s * 0.23))}px ${CLUE_FONT}`;
+    const doubleFont = `700 ${Math.max(7, Math.round(s * 0.19))}px ${CLUE_FONT}`;
+    this.drawUpright(cx, cy, () => {
+      ctx.save();
+      ctx.lineCap = 'round';
+      // Halo behind the diagonal X
+      ctx.strokeStyle = palette.inkHalo;
+      ctx.lineWidth = Math.max(3, s * 0.068);
+      ctx.beginPath();
+      ctx.moveTo(cx - arm, cy - arm);
+      ctx.lineTo(cx + arm, cy + arm);
+      ctx.moveTo(cx + arm, cy - arm);
+      ctx.lineTo(cx - arm, cy + arm);
+      ctx.stroke();
+      ctx.strokeStyle = palette.ink;
+      ctx.lineWidth = Math.max(1.5, s * 0.036);
+      ctx.beginPath();
+      ctx.moveTo(cx - arm, cy - arm);
+      ctx.lineTo(cx + arm, cy + arm);
+      ctx.moveTo(cx + arm, cy - arm);
+      ctx.lineTo(cx - arm, cy + arm);
+      ctx.stroke();
+      if (up < 0 && right < 0 && down < 0 && left < 0) {
+        ctx.fillStyle = palette.ink;
+        ctx.beginPath();
+        ctx.arc(cx, cy, Math.max(2, s * 0.055), 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = palette.inkHalo;
+        ctx.lineWidth = 2.6;
+        ctx.fillStyle = palette.ink;
+        const put = (val: number, px: number, py: number) => {
+          if (val < 0) return;
+          const t = String(val);
+          ctx.font = t.length > 1 ? doubleFont : singleFont;
+          ctx.strokeText(t, px, py);
+          ctx.fillText(t, px, py);
+        };
+        put(up, cx, cy - off + 0.5);
+        put(down, cx, cy + off + 0.5);
+        put(left, cx - off, cy + 0.5);
+        put(right, cx + off, cy + 0.5);
+      }
+      ctx.restore();
+    });
+  }
+
+  /** Rotatable Palisade (fenceShape): 45°-rotated diamond with dashed open sides and centre dot, matching the original game. */
+  private fenceDiamond(canonicalSides: number, cell: number): void {
+    const g = this.grid!;
+    const x = cell % g.w;
+    const y = (cell - x) / g.w;
+    const ctx = this.ctx;
+    const s = this.cell;
+    const cx = this.pad + (x + 0.5) * s;
+    const cy = this.pad + (y + 0.5) * s;
+    const r = s * 0.31;
+    const flags = FENCE_DIAMOND_SIDES[canonicalSides] ?? FENCE_DIAMOND_SIDES[0];
+    this.drawUpright(cx, cy, () => {
+      const T: [number, number] = [cx, cy - r];
+      const R: [number, number] = [cx + r, cy];
+      const B: [number, number] = [cx, cy + r];
+      const L: [number, number] = [cx - r, cy];
+      const segs: readonly [readonly [number, number], readonly [number, number]][] = [
+        [T, L], // NW
+        [T, R], // NE
+        [L, B], // SW
+        [R, B], // SE
+      ];
+      ctx.save();
+      // Dashed guide for open sides
+      ctx.lineCap = 'butt';
+      ctx.setLineDash([Math.max(2, s * 0.048), Math.max(2, s * 0.056)]);
+      ctx.strokeStyle = palette.palisadeGuide;
+      ctx.lineWidth = Math.max(1.1, s * 0.025);
+      ctx.beginPath();
+      for (let i = 0; i < 4; i++) {
+        if (flags[i]) continue;
+        ctx.moveTo(segs[i][0][0], segs[i][0][1]);
+        ctx.lineTo(segs[i][1][0], segs[i][1][1]);
+      }
+      ctx.stroke();
+      // Solid borders with halo for present sides
+      ctx.setLineDash([]);
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = palette.inkHalo;
+      ctx.lineWidth = Math.max(4, s * 0.095);
+      ctx.beginPath();
+      for (let i = 0; i < 4; i++) {
+        if (!flags[i]) continue;
+        ctx.moveTo(segs[i][0][0], segs[i][0][1]);
+        ctx.lineTo(segs[i][1][0], segs[i][1][1]);
+      }
+      ctx.stroke();
+      ctx.strokeStyle = palette.ink;
+      ctx.lineWidth = Math.max(2.3, s * 0.062);
+      ctx.beginPath();
+      for (let i = 0; i < 4; i++) {
+        if (!flags[i]) continue;
+        ctx.moveTo(segs[i][0][0], segs[i][0][1]);
+        ctx.lineTo(segs[i][1][0], segs[i][1][1]);
+      }
+      ctx.stroke();
+      // Centre dot
+      const dotR = Math.max(2.2, s * 0.072);
+      ctx.fillStyle = palette.inkHalo;
+      ctx.beginPath();
+      ctx.arc(cx, cy, dotR + 1.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = palette.ink;
+      ctx.beginPath();
+      ctx.arc(cx, cy, dotR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+  }
+
+  /** Fixed Palisade tile: an axis-aligned small square whose sides are drawn thick where the cell's sides are borders. */
+  private palisadeTile(sides: number, cell: number, upright: boolean): void {
     const g = this.grid!;
     const x = cell % g.w;
     const y = (cell - x) / g.w;
@@ -1091,23 +1785,35 @@ export class Board {
     const half = this.cell * 0.22;
     const cx = this.pad + (x + 0.5) * this.cell;
     const cy = this.pad + (y + 0.5) * this.cell;
-    ctx.lineCap = 'square';
-    ctx.strokeStyle = palette.palisadeGuide;
-    ctx.lineWidth = 1;
-    ctx.strokeRect(cx - half, cy - half, half * 2, half * 2);
-    ctx.strokeStyle = palette.ink;
-    ctx.lineWidth = Math.max(2.5, this.cell * 0.07);
-    ctx.beginPath();
-    const corners: [number, number][] = [[cx - half, cy - half], [cx + half, cy - half], [cx + half, cy + half], [cx - half, cy + half]];
-    for (let dir = 0; dir < 4; dir++) {
-      if (!((sides >> dir) & 1)) continue;
-      const [ax, ay] = corners[dir];
-      const [bx, by] = corners[(dir + 1) % 4];
-      ctx.moveTo(ax, ay);
-      ctx.lineTo(bx, by);
-    }
-    ctx.stroke();
-    ctx.lineCap = 'round';
+    const drawGlyph = () => {
+      ctx.save();
+      ctx.lineCap = 'square';
+      ctx.strokeStyle = palette.palisadeGuide;
+      ctx.lineWidth = Math.max(1.1, this.cell * 0.024);
+      ctx.strokeRect(cx - half, cy - half, half * 2, half * 2);
+      const corners: [number, number][] = [[cx - half, cy - half], [cx + half, cy - half], [cx + half, cy + half], [cx - half, cy + half]];
+      const traceSides = () => {
+        ctx.beginPath();
+        for (let dir = 0; dir < 4; dir++) {
+          if (!((sides >> dir) & 1)) continue;
+          const [ax, ay] = corners[dir];
+          const [bx, by] = corners[(dir + 1) % 4];
+          ctx.moveTo(ax, ay);
+          ctx.lineTo(bx, by);
+        }
+      };
+      ctx.strokeStyle = palette.inkHalo;
+      ctx.lineWidth = Math.max(4.2, this.cell * 0.11);
+      traceSides();
+      ctx.stroke();
+      ctx.strokeStyle = palette.ink;
+      ctx.lineWidth = Math.max(2.5, this.cell * 0.07);
+      traceSides();
+      ctx.stroke();
+      ctx.restore();
+    };
+    if (upright) this.drawUpright(cx, cy, drawGlyph);
+    else drawGlyph();
   }
 
   private miniShape(key: ShapeKey, cell: number): void {
@@ -1121,23 +1827,102 @@ export class Board {
       w = Math.max(w, px + 1);
       h = Math.max(h, py + 1);
     }
-    const unit = (this.cell * 0.62) / Math.max(w, h);
-    const ox = this.pad + (x + 0.5) * this.cell - (w * unit) / 2;
-    const oy = this.pad + (y + 0.5) * this.cell - (h * unit) / 2;
-    this.ctx.fillStyle = palette.ink;
-    for (const [px, py] of pts) this.ctx.fillRect(ox + px * unit + 0.5, oy + py * unit + 0.5, unit - 1, unit - 1);
+    const boardDim = Math.max(1, this.maxPolyDim, w, h);
+    // Keep an identical tile unit across every polyomino on the board.
+    const unit = Math.min(this.cell * 0.165, (this.cell * 0.78) / boardDim);
+    const cx = this.pad + (x + 0.5) * this.cell;
+    const cy = this.pad + (y + 0.5) * this.cell;
+    const ox = cx - (w * unit) / 2;
+    const oy = cy - (h * unit) / 2;
+    this.drawUpright(cx, cy, () => {
+      const ctx = this.ctx;
+      ctx.save();
+      ctx.lineWidth = Math.max(1, unit * 0.12);
+      // Pass 1: draw halo for all tiles first so halos never paint over adjacent tile seams.
+      ctx.fillStyle = palette.inkHalo;
+      for (const [px, py] of pts) {
+        const rx = ox + px * unit + 0.5;
+        const ry = oy + py * unit + 0.5;
+        const rw = unit - 1;
+        ctx.fillRect(rx - 0.8, ry - 0.8, rw + 1.6, rw + 1.6);
+      }
+      // Pass 2: fill and border every tile cleanly.
+      ctx.fillStyle = palette.polyFill;
+      ctx.strokeStyle = palette.polyBorder;
+      for (const [px, py] of pts) {
+        const rx = ox + px * unit + 0.5;
+        const ry = oy + py * unit + 0.5;
+        const rw = unit - 1;
+        ctx.fillRect(rx, ry, rw, rw);
+        ctx.strokeRect(rx, ry, rw, rw);
+      }
+      ctx.restore();
+    });
   }
 }
 
-/** Hatching used to mark rule violations: dark red with a light stripe so it reads on any glass. */
-function makeHatch(ctx: CanvasRenderingContext2D): CanvasPattern | null {
+/** Stroke an upright Gemini (♊) glyph inside a square of half-size `sq`. */
+function drawGeminiGlyph(ctx: CanvasRenderingContext2D, mx: number, my: number, sq: number, color: string): void {
+  const w = sq * 0.58;
+  const h = sq * 0.56;
+  const px = sq * 0.25;
+  const arcBow = sq * 0.16;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = Math.max(1.3, sq * 0.19);
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(mx - w, my - h);
+  ctx.quadraticCurveTo(mx, my - h + arcBow, mx + w, my - h);
+  ctx.moveTo(mx - w, my + h);
+  ctx.quadraticCurveTo(mx, my + h - arcBow, mx + w, my + h);
+  ctx.moveTo(mx - px, my - h + arcBow * 0.4);
+  ctx.lineTo(mx - px, my + h - arcBow * 0.4);
+  ctx.moveTo(mx + px, my - h + arcBow * 0.4);
+  ctx.lineTo(mx + px, my + h - arcBow * 0.4);
+  ctx.stroke();
+}
+
+/** Stroke a strictly upright, symmetric Delta (Δ) glyph inside a square of half-size `sq`. */
+function drawDeltaGlyph(ctx: CanvasRenderingContext2D, mx: number, my: number, sq: number, color: string): void {
+  const halfW = sq * 0.56;
+  const topY = my - sq * 0.52;
+  const botY = my + sq * 0.46;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = Math.max(1.3, sq * 0.19);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  ctx.moveTo(mx, topY);
+  ctx.lineTo(mx + halfW, botY);
+  ctx.lineTo(mx - halfW, botY);
+  ctx.closePath();
+  ctx.stroke();
+}
+
+function roundedRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+/** Hatching used to mark rule violations: crimson with a light stripe so it reads on any glass. */
+function makeHatch(ctx: CanvasRenderingContext2D, theme: string, dpr: number): CanvasPattern | null {
   const c = document.createElement('canvas');
-  const dpr = window.devicePixelRatio || 1;
   const size = 8;
-  c.width = size * dpr;
-  c.height = size * dpr;
+  const px = Math.max(1, Math.round(size * dpr));
+  const actualScale = px / size;
+  c.width = px;
+  c.height = px;
   const p = c.getContext('2d')!;
-  p.scale(dpr, dpr);
+  p.setTransform(actualScale, 0, 0, actualScale, 0, 0);
   const line = (offset: number, style: string, width: number) => {
     p.strokeStyle = style;
     p.lineWidth = width;
@@ -1150,10 +1935,12 @@ function makeHatch(ctx: CanvasRenderingContext2D): CanvasPattern | null {
     p.lineTo(size + 2 + offset, size - 2 + offset);
     p.stroke();
   };
-  line(0, 'rgba(110,20,20,0.75)', 2.2);
-  line(1.6, 'rgba(255,255,255,0.55)', 0.8);
+  const stripe = theme === 'dark' ? 'rgba(248,113,113,0.85)' : 'rgba(130,22,22,0.78)';
+  const accent = theme === 'dark' ? 'rgba(15,23,42,0.6)' : 'rgba(255,255,255,0.55)';
+  line(0, stripe, 2.2);
+  line(1.6, accent, 0.85);
   const pat = ctx.createPattern(c, 'repeat');
-  if (pat && 'setTransform' in pat) pat.setTransform(new DOMMatrix().scale(1 / dpr));
+  if (pat && 'setTransform' in pat) pat.setTransform(new DOMMatrix().scale(1 / actualScale));
   return pat;
 }
 
@@ -1178,7 +1965,7 @@ function deepen(hex: string): string {
   const d = (max - min) / 255;
   const sat = d === 0 ? 0 : d / (1 - Math.abs(2 * l - 1));
   if (d !== 0) {
-    if (max === r) h = ((g - b) / 255 / d) % 6;
+    if (max === r) h = (((g - b) / 255 / d) % 6 + 6) % 6;
     else if (max === g) h = (b - r) / 255 / d + 2;
     else h = (r - g) / 255 / d + 4;
   }
@@ -1188,7 +1975,7 @@ function deepen(hex: string): string {
   const x = c * (1 - Math.abs((h % 2) - 1));
   const m = l2 - c / 2;
   const [r2, g2, b2] = h < 1 ? [c, x, 0] : h < 2 ? [x, c, 0] : h < 3 ? [0, c, x] : h < 4 ? [0, x, c] : h < 5 ? [x, 0, c] : [c, 0, x];
-  const to = (v: number) => Math.round((v + m) * 255).toString(16).padStart(2, '0');
+  const to = (v: number) => Math.max(0, Math.min(255, Math.round((v + m) * 255))).toString(16).padStart(2, '0');
   return `#${to(r2)}${to(g2)}${to(b2)}`;
 }
 
@@ -1227,24 +2014,76 @@ export function solutionView(puzzle: Puzzle, labels: ArrayLike<number>): PlayerS
   return ps;
 }
 
-/** Small canvas drawing a shape, for the rules panel. */
-export function shapeIcon(key: ShapeKey, unit = 9, fill = '#374151'): HTMLCanvasElement {
-  const pts = parseKey(key);
+/** Small canvas drawing a shape, for the rules panel and goal strip. */
+export function shapeIcon(
+  key: ShapeKey,
+  unit = 9,
+  fill = '#374151',
+  options?: { maxHeight?: number; horizontal?: boolean },
+): HTMLCanvasElement {
+  let pts = parseKey(key);
   let w = 0;
   let h = 0;
   for (const [x, y] of pts) {
     w = Math.max(w, x + 1);
     h = Math.max(h, y + 1);
   }
+  if (options?.horizontal && h > w) {
+    pts = pts.map(([x, y]) => [y, x] as [number, number]);
+    [w, h] = [h, w];
+  }
+  const pad = 3;
+  let drawUnit = unit;
+  if (options?.maxHeight && h * drawUnit + pad * 2 > options.maxHeight) {
+    drawUnit = Math.max(3, (options.maxHeight - pad * 2) / h);
+  }
+  const cssW = Math.ceil(w * drawUnit + pad * 2);
+  const cssH = Math.ceil(h * drawUnit + pad * 2);
   const c = document.createElement('canvas');
   const dpr = window.devicePixelRatio || 1;
-  c.width = (w * unit + 6) * dpr;
-  c.height = (h * unit + 6) * dpr;
-  c.style.width = `${w * unit + 6}px`;
-  c.style.height = `${h * unit + 6}px`;
+  c.width = Math.round(cssW * dpr);
+  c.height = Math.round(cssH * dpr);
+  c.style.width = `${cssW}px`;
+  c.style.height = `${cssH}px`;
   const ctx = c.getContext('2d')!;
-  ctx.scale(dpr, dpr);
+  ctx.setTransform(c.width / cssW, 0, 0, c.height / cssH, 0, 0);
   ctx.fillStyle = fill;
-  for (const [x, y] of pts) ctx.fillRect(3 + x * unit + 0.5, 3 + y * unit + 0.5, unit - 1, unit - 1);
+  const gap = Math.min(1, drawUnit * 0.16);
+  for (const [x, y] of pts) ctx.fillRect(pad + x * drawUnit + gap / 2, pad + y * drawUnit + gap / 2, drawUnit - gap, drawUnit - gap);
+  return c;
+}
+
+/** Small canvas drawing a Gemini (white square ♊) or Delta (black square Δ) edge badge. */
+export function edgeBadgeIcon(kind: 'gemini' | 'delta', size = 14): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.className = 'rose-dot-icon';
+  const dpr = window.devicePixelRatio || 1;
+  c.width = Math.round(size * dpr);
+  c.height = Math.round(size * dpr);
+  c.style.width = `${size}px`;
+  c.style.height = `${size}px`;
+  const ctx = c.getContext('2d')!;
+  ctx.setTransform(c.width / size, 0, 0, c.height / size, 0, 0);
+  const pad = 1;
+  const side = size - pad * 2;
+  const mx = size / 2;
+  const my = size / 2;
+  const sq = side / 2;
+  roundedRect(ctx, pad, pad, side, side, 2.5);
+  if (kind === 'gemini') {
+    ctx.fillStyle = '#fbf7ef';
+    ctx.fill();
+    ctx.strokeStyle = '#2b2420';
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+    drawGeminiGlyph(ctx, mx, my, sq, '#191512');
+  } else {
+    ctx.fillStyle = '#1b1817';
+    ctx.fill();
+    ctx.strokeStyle = '#e7dfd1';
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+    drawDeltaGlyph(ctx, mx, my, sq, '#fbf7ef');
+  }
   return c;
 }

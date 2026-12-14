@@ -3,6 +3,7 @@ import type { Rng } from '../random.ts';
 import { isRectangleKey, regionKey, type ShapeKey } from '../shape.ts';
 import type { Clue, Labels, RuleKind } from '../types.ts';
 import { neighbourInDirection, vertexCells } from '../grid.ts';
+import { canonicalFenceSides } from '../rules/foreign.ts';
 import { adjacentRegions, hasCross, regionsOf } from './partition.ts';
 
 /**
@@ -99,11 +100,16 @@ export function deriveClueUnits(g: Grid, labels: Labels, rng: Rng, opt: ClueOpti
     if (has('areaNumber')) kinds.push('areaNumber');
     if (has('polyomino')) kinds.push('polyomino');
     if (has('palisade')) kinds.push('palisade');
+    if (has('fenceShape')) kinds.push('fenceShape');
     if (kinds.length && !has('rose')) {
       for (const r of regions.keys()) {
         const [cell] = someCells(r, 1);
         const kind = rng.pick(kinds);
-        const clue: Clue = kind === 'areaNumber' ? { type: 'areaNumber', cell, value: sizes[r] } : kind === 'polyomino' ? { type: 'polyomino', cell, shape: keys[r] } : { type: 'palisade', cell, sides: palisadeSides(g, labels, cell) };
+        const clue: Clue =
+          kind === 'areaNumber' ? { type: 'areaNumber', cell, value: sizes[r] }
+          : kind === 'polyomino' ? { type: 'polyomino', cell, shape: keys[r] }
+          : kind === 'fenceShape' ? { type: 'fenceShape', cell, sides: canonicalFenceSides(palisadeSides(g, labels, cell)) }
+          : { type: 'palisade', cell, sides: palisadeSides(g, labels, cell) };
         units.push({ kind, clues: [clue], required: true });
       }
       units.push({ kind: 'solitude', clues: [{ type: 'solitude' }], required: true });
@@ -120,9 +126,21 @@ export function deriveClueUnits(g: Grid, labels: Labels, rng: Rng, opt: ClueOpti
     }
   }
 
+  if (has('fenceShape')) {
+    for (const r of regions.keys()) {
+      const avail = regions[r].filter((c) => !taken.has(c)).length;
+      const limit = opt.palisadesPerRegion ?? (has('areaNumber') ? Math.max(1, Math.floor(avail / 2)) : sizes[r]);
+      for (const cell of someCells(r, limit)) {
+        units.push({ kind: 'fenceShape', clues: [{ type: 'fenceShape', cell, sides: canonicalFenceSides(palisadeSides(g, labels, cell)) }] });
+      }
+    }
+  }
+
   if (has('palisade')) {
     for (const r of regions.keys()) {
-      for (const cell of someCells(r, opt.palisadesPerRegion ?? sizes[r])) {
+      const avail = regions[r].filter((c) => !taken.has(c)).length;
+      const limit = opt.palisadesPerRegion ?? (has('areaNumber') ? Math.max(1, Math.floor(avail / 2)) : sizes[r]);
+      for (const cell of someCells(r, limit)) {
         units.push({ kind: 'palisade', clues: [{ type: 'palisade', cell, sides: palisadeSides(g, labels, cell) }] });
       }
     }

@@ -33,6 +33,21 @@ export function isRectangle(w: number, cells: readonly number[]): boolean {
  * enumeration would say nothing; a numbered or nearly full component has a
  * handful, and those are the telling ones.
  */
+interface BoxyScratch {
+  inter: Int32Array;
+  seenStamp: Int32Array;
+  stamp: number;
+}
+const boxyScratchCache = new WeakMap<Grid, BoxyScratch>();
+function boxyScratchFor(g: Grid): BoxyScratch {
+  let s = boxyScratchCache.get(g);
+  if (!s) {
+    s = { inter: new Int32Array(g.cells), seenStamp: new Int32Array(g.cells), stamp: 0 };
+    boxyScratchCache.set(g, s);
+  }
+  return s;
+}
+
 const MAX_RECTS = 60;
 
 /**
@@ -51,6 +66,11 @@ export class BoxyRule implements Rule {
 
   private dropNonRect(state: State, comp: Comp): boolean {
     if (!comp.shapes) return true;
+    let hasBad = false;
+    for (const k of comp.shapes) {
+      if (!isRectangleKey(k)) { hasBad = true; break; }
+    }
+    if (!hasBad) return true;
     for (const k of [...comp.shapes]) if (!isRectangleKey(k) && !state.excludeShape(comp, k)) return false;
     return true;
   }
@@ -61,11 +81,13 @@ export class BoxyRule implements Rule {
 
   propagate(state: State, out: Deduction[]): boolean {
     const g = state.grid;
-    for (const comp of state.comps.values()) {
-      if (!this.dropNonRect(state, comp)) return false;
+    for (const rawComp of state.comps.values()) {
+      if (!this.dropNonRect(state, rawComp)) return false;
+      let comp = state.compById[rawComp.id]!;
       const b = bbox(g.w, comp.cells);
       const area = (b.x1 - b.x0 + 1) * (b.y1 - b.y0 + 1);
       if (!state.narrow(comp, area, comp.hi)) return false;
+      comp = state.compById[comp.id]!;
       if (area > comp.cells.length) {
         // fill the box
         for (let y = b.y0; y <= b.y1; y++) {
@@ -113,8 +135,14 @@ export class BoxyRule implements Rule {
       }
     }
     if (combos > MAX_RECTS) return true;
-    const inter = new Int32Array(g.cells);
-    const union = new Uint8Array(g.cells);
+    const scratch = boxyScratchFor(g);
+    if (scratch.stamp >= 0x7fffffff) {
+      scratch.seenStamp.fill(0);
+      scratch.stamp = 0;
+    }
+    const stamp = ++scratch.stamp;
+    const inter = scratch.inter;
+    const seen = scratch.seenStamp;
     let count = 0;
     for (let x0 = b.x0; x0 >= 0; x0--) {
       for (let x1 = b.x1; x1 < g.w; x1++) {
@@ -130,8 +158,12 @@ export class BoxyRule implements Rule {
             for (let y = y0; y <= y1; y++) {
               for (let x = x0; x <= x1; x++) {
                 const c = y * g.w + x;
-                union[c] = 1;
-                inter[c]++;
+                if (seen[c] !== stamp) {
+                  seen[c] = stamp;
+                  inter[c] = 1;
+                } else {
+                  inter[c]++;
+                }
               }
             }
           }
@@ -144,8 +176,8 @@ export class BoxyRule implements Rule {
       for (let i = 0; i < es.length; i++) {
         if (state.edge[es[i]] !== UNKNOWN) continue;
         const o = g.adj[c][i];
-        if (inter[o] === count) out.push({ edge: es[i], value: JOIN, technique: 'shape-place', tier: 3 });
-        else if (!union[o]) out.push({ edge: es[i], value: WALL, technique: 'shape-place', tier: 3 });
+        if (seen[o] !== stamp) out.push({ edge: es[i], value: WALL, technique: 'shape-place', tier: 3 });
+        else if (inter[o] === count) out.push({ edge: es[i], value: JOIN, technique: 'shape-place', tier: 3 });
       }
     }
     return true;
@@ -236,6 +268,11 @@ export class NonBoxyRule implements Rule {
 
   private dropRect(state: State, comp: Comp): boolean {
     if (!comp.shapes) return true;
+    let hasBad = false;
+    for (const k of comp.shapes) {
+      if (isRectangleKey(k)) { hasBad = true; break; }
+    }
+    if (!hasBad) return true;
     for (const k of [...comp.shapes]) if (isRectangleKey(k) && !state.excludeShape(comp, k)) return false;
     return true;
   }
@@ -246,11 +283,13 @@ export class NonBoxyRule implements Rule {
 
   propagate(state: State, out: Deduction[]): boolean {
     const g = state.grid;
-    for (const comp of state.comps.values()) {
-      if (!this.dropRect(state, comp)) return false;
+    for (const rawComp of state.comps.values()) {
+      if (!this.dropRect(state, rawComp)) return false;
+      let comp = state.compById[rawComp.id]!;
       if (!isRectangle(g.w, comp.cells)) continue;
       // a rectangle must grow: at least one more cell
       if (!state.narrow(comp, comp.cells.length + 1, comp.hi)) return false;
+      comp = state.compById[comp.id]!;
       let exits = 0;
       let last = -1;
       for (const e of state.openEdges(comp)) {

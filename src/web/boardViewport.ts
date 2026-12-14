@@ -4,7 +4,7 @@
  * The stage has transform-origin center and uses translate(...) scale(...).
  */
 export const MIN_BOARD_ZOOM = 1;
-export const MAX_BOARD_ZOOM = 5;
+export const MAX_BOARD_ZOOM = 8;
 
 export interface BoardView {
   zoom: number;

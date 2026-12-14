@@ -1,6 +1,6 @@
 import { makeGrid, type Grid } from './grid.ts';
 import { buildRules, type Deduction, type Rule } from './rules/index.ts';
-import { regionsFromLabels, State, UNKNOWN } from './state.ts';
+import { State, UNKNOWN } from './state.ts';
 import type { Labels, Puzzle } from './types.ts';
 
 /** A puzzle compiled into grid + rule objects. */
@@ -10,9 +10,9 @@ export interface Engine {
   rules: Rule[];
 }
 
-export function createEngine(puzzle: Puzzle): Engine {
-  const grid = makeGrid(puzzle.width, puzzle.height, puzzle.holes ?? []);
-  validate(puzzle, grid);
+export function createEngine(puzzle: Puzzle, cachedGrid?: Grid, skipValidate = false): Engine {
+  const grid = cachedGrid ?? makeGrid(puzzle.width, puzzle.height, puzzle.holes ?? []);
+  if (!skipValidate) validate(puzzle, grid);
   return { puzzle, grid, rules: buildRules(puzzle, grid) };
 }
 
@@ -65,6 +65,9 @@ export interface PropagateOptions {
   /** Apply only the lowest available tier per round and record each round. */
   stepwise?: boolean;
   steps?: Step[];
+  /** Optional integer edge-settlement counter + early-stop cap (used by bifurcate). */
+  settledRef?: { count: number };
+  maxEdges?: number;
 }
 
 /**
@@ -82,32 +85,50 @@ export function initialState(engine: Engine, opts: PropagateOptions & { propagat
 }
 
 function apply(state: State, ds: Deduction[], opts: PropagateOptions): boolean {
-  if (ds.length === 0) return true;
+  const len = ds.length;
+  if (len === 0) return true;
   let tier = Infinity;
-  if (opts.stepwise) for (const d of ds) if (d.tier < tier) tier = d.tier;
-  const step: Step = { tier: opts.stepwise ? tier : 0, techniques: {}, edges: 0 };
-  for (const d of ds) {
+  if (opts.stepwise) {
+    for (let i = 0; i < len; i++) if (ds[i].tier < tier) tier = ds[i].tier;
+  }
+  const recordSteps = opts.steps !== undefined;
+  const settledRef = opts.settledRef;
+  let edges = 0;
+  let maxTier = opts.stepwise ? tier : 0;
+  let techniques: Record<string, number> | undefined;
+  for (let i = 0; i < len; i++) {
+    const d = ds[i];
     if (opts.stepwise && d.tier !== tier) continue;
     const cur = state.edge[d.edge];
     if (cur === d.value) continue;
     if (cur !== UNKNOWN) return false;
     if (!state.setEdge(d.edge, d.value)) return false;
-    step.edges++;
-    step.techniques[d.technique] = (step.techniques[d.technique] ?? 0) + 1;
-    if (!opts.stepwise) step.tier = Math.max(step.tier, d.tier);
+    edges++;
+    if (recordSteps) {
+      techniques ??= {};
+      techniques[d.technique] = (techniques[d.technique] ?? 0) + 1;
+      if (!opts.stepwise && d.tier > maxTier) maxTier = d.tier;
+    }
   }
-  if (step.edges && opts.steps) opts.steps.push(step);
+  if (settledRef) settledRef.count += edges;
+  if (edges && recordSteps) opts.steps!.push({ tier: maxTier, techniques: techniques!, edges });
   return true;
 }
 
 /** Run all propagators to a fixpoint. Returns false on contradiction. */
 export function propagate(engine: Engine, state: State, opts: PropagateOptions = {}): boolean {
+  const out: Deduction[] = [];
+  const rules = engine.rules;
+  const rLen = rules.length;
+  const maxEdges = opts.maxEdges;
+  const settledRef = opts.settledRef;
   for (;;) {
-    const out: Deduction[] = [];
+    out.length = 0;
     const v0 = state.version;
     const u0 = state.unknownCount;
-    for (const r of engine.rules) if (!r.propagate(state, out)) return false;
+    for (let i = 0; i < rLen; i++) if (!rules[i].propagate(state, out)) return false;
     if (out.length && !apply(state, out, opts)) return false;
+    if (maxEdges !== undefined && settledRef && settledRef.count >= maxEdges) return true;
     // Fixpoint: no edge set and no fact narrowed this round.
     if (state.version === v0 && state.unknownCount === u0) return true;
   }
@@ -115,9 +136,28 @@ export function propagate(engine: Engine, state: State, opts: PropagateOptions =
 
 /** Check a complete partition against every rule. */
 export function verify(engine: Engine, labels: Labels): boolean {
-  const regions = regionsFromLabels(labels);
   const g = engine.grid;
-  for (let c = 0; c < g.cells; c++) if ((labels[c] < 0) !== (g.active[c] === 0)) return false;
+  if (labels.length !== g.cells) return false;
+  // Normalize arbitrary non-negative label IDs to dense 0..k-1 in scan order so
+  // rule checks indexing `regions[norm[c]]` always match `regions` regardless of raw IDs.
+  const norm = new Int32Array(g.cells);
+  const map = new Map<number, number>();
+  const regions: number[][] = [];
+  for (let c = 0; c < g.cells; c++) {
+    if ((labels[c] < 0) !== (g.active[c] === 0)) return false;
+    if (labels[c] < 0) {
+      norm[c] = -1;
+      continue;
+    }
+    let id = map.get(labels[c]);
+    if (id === undefined) {
+      id = regions.length;
+      map.set(labels[c], id);
+      regions.push([]);
+    }
+    norm[c] = id;
+    regions[id].push(c);
+  }
   // connectivity of each region
   for (const r of regions) {
     const inR = new Set(r);
@@ -129,5 +169,5 @@ export function verify(engine: Engine, labels: Labels): boolean {
     }
     if (seen.size !== r.length) return false;
   }
-  return engine.rules.every((rule) => rule.check(g, labels, regions));
+  return engine.rules.every((rule) => rule.check(g, norm, regions));
 }

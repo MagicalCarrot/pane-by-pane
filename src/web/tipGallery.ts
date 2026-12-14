@@ -39,9 +39,9 @@ function elt<K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', value = ''
   return node;
 }
 
-function section(title: string, content: string, cls: string): HTMLElement {
+function section(title: string, content: string, cls: string, language: Lang): HTMLElement {
   const p = elt('p', cls);
-  p.append(elt('strong', '', title + '：'), document.createTextNode(content));
+  p.append(elt('strong', '', title + (language === 'zh' ? '：' : ': ')), document.createTextNode(content));
   return p;
 }
 
@@ -77,18 +77,43 @@ function figure(scene: Scene, accessibleLabel: string, id: LessonId): HTMLElemen
     if (opens.has(row + ',' + col + ',D')) cell.classList.add('tip-open-bottom');
     board.append(cell);
   }
-  if (scene.vertex) board.append(elt('span','tip-vertex-clue', scene.vertex));
+  if (scene.vertex) {
+    const vEl = elt('span', 'tip-vertex-clue');
+    const count = Number(scene.vertex);
+    if (count >= 1 && count <= 4) {
+      vEl.classList.add('tip-vertex-dots', `tip-dots-${count}`);
+      vEl.setAttribute('aria-label', scene.vertex);
+      for (let i = 0; i < count; i++) vEl.append(elt('i', 'tip-dot'));
+    } else {
+      vEl.textContent = scene.vertex;
+    }
+    board.append(vEl);
+  }
   if (scene.invalid) board.append(elt('span', 'tip-invalid-stamp','×'));
   fig.append(board);
   return fig;
 }
 
-const LINKS = [
-  ['塞德莎 · 常用技巧', 'https://www.bilibili.com/video/BV1XAdJB7EgR/'],
-  ['塞德莎 · 环纹奇偶染色', 'https://www.bilibili.com/video/BV1CrQUBgECk/'],
-  ['塞德莎 · 围栏专题', 'https://www.bilibili.com/video/BV1zWdSBLEqo/'],
-  ['Steam · Loopy / Bricky 讨论', 'https://steamcommunity.com/app/4160210/discussions/0/796716542888934780/'],
-] as const;
+const LINKS: Record<Lang, readonly (readonly [string, string])[]> = {
+  zh: [
+    ['塞德莎 · 常用技巧', 'https://www.bilibili.com/video/BV1XAdJB7EgR/'],
+    ['塞德莎 · 环纹奇偶染色', 'https://www.bilibili.com/video/BV1CrQUBgECk/'],
+    ['塞德莎 · 围栏专题', 'https://www.bilibili.com/video/BV1zWdSBLEqo/'],
+    ['Steam · Loopy / Bricky 讨论', 'https://steamcommunity.com/app/4160210/discussions/0/796716542888934780/'],
+  ],
+  en: [
+    ['Common techniques video (Bilibili, ZH)', 'https://www.bilibili.com/video/BV1XAdJB7EgR/'],
+    ['Loopy parity coloring video (Bilibili, ZH)', 'https://www.bilibili.com/video/BV1CrQUBgECk/'],
+    ['Palisade guide video (Bilibili, ZH)', 'https://www.bilibili.com/video/BV1zWdSBLEqo/'],
+    ['Steam · Loopy / Bricky discussion', 'https://steamcommunity.com/app/4160210/discussions/0/796716542888934780/'],
+  ],
+  ko: [
+    ['자주 쓰이는 요령 영상 (Bilibili, ZH)', 'https://www.bilibili.com/video/BV1XAdJB7EgR/'],
+    ['질긴 고리 홀짝 색칠 영상 (Bilibili, ZH)', 'https://www.bilibili.com/video/BV1CrQUBgECk/'],
+    ['울타리 공략 영상 (Bilibili, ZH)', 'https://www.bilibili.com/video/BV1zWdSBLEqo/'],
+    ['Steam · Loopy / Bricky 토론', 'https://steamcommunity.com/app/4160210/discussions/0/796716542888934780/'],
+  ],
+};
 
 export function renderTipGallery(container: HTMLElement, language: Lang, puzzle?: Puzzle): void {
   const ui = TOOL_LABELS[language];
@@ -159,9 +184,9 @@ export function renderTipGallery(container: HTMLElement, language: Lang, puzzle?
     }
 
     content.append(intro, exampleArea, explanation, controls,
-      section(GUIDE[language].premise, premise, 'tip-condition'),
-      section(GUIDE[language].deduction, deduction, 'tip-deduction'),
-      section(GUIDE[language].warning, warning, 'tip-warning'));
+      section(GUIDE[language].premise, premise, 'tip-condition', language),
+      section(GUIDE[language].deduction, deduction, 'tip-deduction', language),
+      section(GUIDE[language].warning, warning, 'tip-warning', language));
     details.append(content);
     update();
     return details;
@@ -190,7 +215,7 @@ export function renderTipGallery(container: HTMLElement, language: Lang, puzzle?
 
   const sources = elt('div', 'tip-sources');
   sources.append(elt('strong','',GUIDE[language].sources));
-  for (const [name, url] of LINKS) {
+  for (const [name, url] of LINKS[language]) {
     const a = elt('a','',name);
     a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer';
     sources.append(a);

@@ -1,10 +1,11 @@
 import { createEngine } from '../engine/engine.ts';
-import { shapeName } from '../engine/shape.ts';
+import { shapeName, shapeSize } from '../engine/shape.ts';
 import { RULE_KINDS, type Puzzle, type RuleKind } from '../engine/types.ts';
-import { ruleConflict, type GenerateOptions } from '../engine/generator/generate.ts';
+import { pairwiseRuleConflict, ruleConflict, type GenerateOptions, type RuleConflict } from '../engine/generator/generate.ts';
 import { checkCompletion, findViolations, nextHint } from './analysis.ts';
-import { Board, refreshBoardPalette, shapeIcon, solutionView } from './board.ts';
-import { PlayerState, WALL, type PlayerCheckpoint } from './model.ts';
+import { Board, ROSE_GLYPHS, edgeBadgeIcon, refreshBoardPalette, shapeIcon, solutionView } from './board.ts';
+import { boardPalette, tintedPane } from './boardPalette.ts';
+import { HUES, PlayerState, WALL, type PlayerCheckpoint } from './model.ts';
 import type { WorkerIn, WorkerOut } from './worker.ts';
 import { M, applyStatic, lang, setLang } from './i18n.ts';
 import { parsePresetPack, type PresetLevel, type PresetPack } from '../presets.ts';
@@ -12,8 +13,8 @@ import { readPersonalPack, savePersonalPack } from './presetStore.ts';
 import { organizeLevels, flattenedLevels, levelLocation, type LevelEntry, type LevelZone } from './levelCatalog.ts';
 import { readLevelProgress, saveLevelProgress, completeLevel, chapterProgress } from './levelProgress.ts';
 import { restoredPuzzleArgs, type LastPuzzle } from './lastPuzzle.ts';
-import { formatStars } from './difficultyStars.ts';
-import { COMMUNITY_GROUPS, COMMUNITY_PICKS, workshopUrl } from './communityCatalog.ts';
+import { formatDifficultyBadge, formatStars } from './difficultyStars.ts';
+import { buildTrueRandomOptions } from './randomGenerator.ts';
 import { uniqueRuleClues } from './ruleHelp.ts';
 import { renderBeginnerTips } from './beginnerTips.ts';
 import { chooseBackAction, installAndroidBack, type CapacitorBridge } from './androidBack.ts';
@@ -21,18 +22,31 @@ import { THEMES, getTheme, initTheme, setTheme } from './theme.ts';
 
 initTheme();
 applyStatic();
+document.title = M.title;
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
 const form = $<HTMLFormElement>('gen-form');
 const genBtn = $<HTMLButtonElement>('generate');
+const genRandomBtn = $<HTMLButtonElement>('generate-random');
 const genStatus = $('gen-status');
+const genBanner = $('gen-banner');
+const genBannerText = $('gen-banner-text');
+const genCancelBtn = $<HTMLButtonElement>('gen-cancel');
 const info = $('info');
 const starsEl = $('stars');
+const difficultyBadgeEl = $('difficulty-badge');
 const rulesInfo = $('rules-info');
 const statusEl = $('status');
 const doneEl = $('done');
 const errorMode = $<HTMLSelectElement>('error-mode');
+const ERROR_MODE_KEY = 'pbp:errorMode';
+try {
+  const savedErrMode = localStorage.getItem(ERROR_MODE_KEY);
+  if (savedErrMode === 'always' || savedErrMode === 'check' || savedErrMode === 'off') {
+    errorMode.value = savedErrMode;
+  }
+} catch { /* ignore */ }
 const goalDialog = $<HTMLDialogElement>('goal-dialog');
 const goalArea = $('goal-area');
 const goalBar = $('goal-bar');
@@ -41,8 +55,13 @@ const revealDialog = $<HTMLDialogElement>('reveal-dialog');
 const revealBtn = $<HTMLButtonElement>('reveal');
 const warnDialog = $<HTMLDialogElement>('warn-dialog');
 const settingsDialog = $<HTMLDialogElement>('settings-dialog');
+const generatorDialog = $<HTMLDialogElement>('generator-dialog');
 const tipsDialog = $<HTMLDialogElement>('tips-dialog');
 renderBeginnerTips($('tips-content'), lang);
+
+function openModal(dialog: HTMLDialogElement): void {
+  if (!dialog.open) dialog.showModal();
+}
 
 let returnAfterTips: HTMLDialogElement | null = null;
 function openTips(from: HTMLDialogElement): void {
@@ -50,7 +69,7 @@ function openTips(from: HTMLDialogElement): void {
   renderBeginnerTips($('tips-content'), lang, current?.puzzle);
   from.close();
   returnAfterTips = from;
-  tipsDialog.showModal();
+  openModal(tipsDialog);
 }
 $('tips-from-goal').addEventListener('click', () => openTips(goalDialog));
 $('tips-from-settings').addEventListener('click', () => openTips(settingsDialog));
@@ -62,30 +81,75 @@ tipsDialog.addEventListener('click', (event) => {
 tipsDialog.addEventListener('close', () => {
   const previous = returnAfterTips;
   returnAfterTips = null;
-  if (previous && (previous !== goalDialog || current)) previous.showModal();
+  if (previous && (previous !== goalDialog || current)) openModal(previous);
 });
 
-// The board keeps only playing controls. All infrequent actions live in Settings.
+// The board keeps only playing controls. Settings and Generator live in dedicated dialogs.
 $('settings-entry').addEventListener('click', () => {
   dismissCoach();
-  if (!settingsDialog.open) settingsDialog.showModal();
+  if (generatorDialog.open) generatorDialog.close();
+  openModal(settingsDialog);
 });
 $('settings-close').addEventListener('click', () => settingsDialog.close());
 settingsDialog.addEventListener('click', (event) => {
   if (event.target === settingsDialog) settingsDialog.close();
 });
 
+$('generator-entry').addEventListener('click', () => {
+  dismissCoach();
+  if (settingsDialog.open) settingsDialog.close();
+  if (levelsDialog.open) levelsDialog.close();
+  openModal(generatorDialog);
+});
+$('generator-close').addEventListener('click', () => generatorDialog.close());
+generatorDialog.addEventListener('click', (event) => {
+  if (event.target === generatorDialog) generatorDialog.close();
+});
+
 /** A warning the user has to see: shown as a modal, not a status line. */
 function warn(text: string, title = M.warnTitle): void {
   $('warn-title').textContent = title;
   $('warn-text').textContent = text;
-  warnDialog.showModal();
+  if (warnDialog.open) warnDialog.close();
+  openModal(warnDialog);
 }
 $('warn-close').addEventListener('click', () => warnDialog.close());
-// Cycle through Korean → English → Simplified Chinese; chosen language persists.
+warnDialog.addEventListener('click', (event) => {
+  if (event.target === warnDialog) warnDialog.close();
+});
+
+/** Re-render every visible text node in-place after a language switch without closing Settings. */
+function applyLanguageUi(): void {
+  applyStatic();
+  document.title = M.title;
+  refreshPresetUi();
+  buildColorPicker();
+  syncRows();
+  renderBeginnerTips($('tips-content'), lang, current?.puzzle);
+  if (isGenerating()) {
+    const busyText = lastGenAttempt > 0 ? M.generatingAttempt(lastGenAttempt) : M.generating;
+    genBannerText.textContent = busyText;
+    genStatus.textContent = busyText;
+  } else if (lastGenSummary) {
+    genStatus.textContent = lastGenSummary.seconds !== undefined
+      ? M.generatedIn(lastGenSummary.seconds, lastGenSummary.seed)
+      : `${M.seed} ${lastGenSummary.seed}`;
+  }
+  if (current) {
+    refreshDifficultyDisplay(current.stars, current.difficulty);
+    buildRulesInfo(current.puzzle);
+    buildGoalBar(current.puzzle, current.stars);
+    revealBtn.textContent = board.reveal ? M.hideSolution : M.reveal;
+    resetHint();
+    if (board.reveal) setStatus(M.revealing);
+    else refreshStatus();
+  }
+}
+
+// Cycle through Korean → English → Simplified Chinese; keeps Settings open in place.
 $('lang').addEventListener('click', () => {
   setLang(lang === 'ko' ? 'en' : lang === 'en' ? 'zh' : 'ko');
-  refreshPresetUi();
+  applyLanguageUi();
 });
 
 interface Current {
@@ -94,10 +158,54 @@ interface Current {
   engine: ReturnType<typeof createEngine>;
   ps: PlayerState;
   key: string;
+  stars: number;
+  difficulty: number;
   presetKey?: string;
 }
 let current: Current | null = null;
-let worker: Worker | null = null;
+const idleWorkers: Worker[] = [];
+let activeWorkers: Worker[] = [];
+let genRunId = 0;
+let nextJobId = 1;
+const isGenerating = () => activeWorkers.length > 0;
+const maxWorkerPool = () => {
+  const cores = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 2;
+  return Math.min(4, Math.max(1, cores - 1));
+};
+function acquireWorker(): Worker {
+  const warm = idleWorkers.pop();
+  return warm ?? new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+}
+function releaseWorker(w: Worker, terminate = false): void {
+  w.onmessage = null;
+  w.onerror = null;
+  w.onmessageerror = null;
+  const idx = activeWorkers.indexOf(w);
+  if (idx >= 0) activeWorkers.splice(idx, 1);
+  if (terminate || idleWorkers.length >= maxWorkerPool()) {
+    w.terminate();
+  } else {
+    idleWorkers.push(w);
+  }
+}
+function stopActiveWorkers(): void {
+  genRunId++;
+  const busy = activeWorkers;
+  activeWorkers = [];
+  for (const w of busy) {
+    w.onmessage = null;
+    w.onerror = null;
+    w.onmessageerror = null;
+    w.terminate();
+  }
+}
+window.addEventListener('beforeunload', () => {
+  stopActiveWorkers();
+  while (idleWorkers.length) idleWorkers.pop()!.terminate();
+});
+let lastWasTrueRandom = false;
+let lastGenAttempt = 0;
+let lastGenSummary: { seconds?: string; seed: number } | null = null;
 let hypothesis: { key: string; checkpoint: PlayerCheckpoint } | null = null;
 
 const board = new Board($<HTMLCanvasElement>('board'), {
@@ -105,6 +213,10 @@ const board = new Board($<HTMLCanvasElement>('board'), {
   onArea: (info) => {
     if (info) setStatus(M.areaOf(info.count));
     else refreshStatus();
+  },
+  onHintClear: () => {
+    resetHint();
+    refreshStatus();
   },
 });
 
@@ -121,6 +233,11 @@ for (const button of themeButtons) {
     if (!THEMES.some((theme) => theme === choice)) return;
     setTheme(choice as typeof THEMES[number]);
     refreshBoardPalette();
+    refreshColorPicker();
+    if (current) {
+      buildRulesInfo(current.puzzle);
+      buildGoalBar(current.puzzle, current.stars);
+    }
     board.draw();
     updateThemeButtons();
   });
@@ -129,20 +246,45 @@ updateThemeButtons();
 
 // -- options / URL -------------------------------------------------------------
 
+function clampInt(value: number, lo: number, hi: number, fallback: number): number {
+  const n = Number.isFinite(value) ? Math.round(value) : fallback;
+  return Math.min(hi, Math.max(lo, n));
+}
+
+function normalizeStars(loRaw: number, hiRaw: number): [number, number] {
+  const a = clampInt(loRaw, 1, 7, 1);
+  const b = clampInt(hiRaw, 1, 7, 7);
+  return a <= b ? [a, b] : [b, a];
+}
+
+function parseSeedInput(raw: string): number | undefined {
+  const s = raw.trim();
+  if (!s) return undefined;
+  if (/^\d+$/.test(s)) return Number(s) >>> 0;
+  // Hash non-numeric text deterministically so any seed string is repeatable.
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return h >>> 0;
+}
+
 function readOptions(): GenerateOptions {
   const num = (id: string) => Number($<HTMLInputElement>(id).value);
+  const width = clampInt(num('w'), 3, 20, 6);
+  const height = clampInt(num('h'), 3, 20, 6);
+  const large = width * height >= 144;
   const rules = [...form.querySelectorAll<HTMLInputElement>('#rules input:checked')].map((i) => i.value as RuleKind);
-  const seedText = $<HTMLInputElement>('seed').value.trim();
+  const seedText = $<HTMLInputElement>('seed').value;
   return {
-    width: num('w'),
-    height: num('h'),
+    width,
+    height,
     rules,
-    stars: [num('starLo'), num('starHi')],
-    seed: seedText ? Number(seedText) >>> 0 : undefined,
+    stars: normalizeStars(num('starLo'), num('starHi')),
+    seed: parseSeedInput(seedText),
     mask: $<HTMLInputElement>('mask').checked ? 'symmetric' : 'rect',
     walls: $<HTMLInputElement>('walls').checked,
-    roseSymbols: Math.min(4, Math.max(1, num('rose') || 2)),
-    attempts: 300,
+    roseSymbols: clampInt(num('rose'), 1, 4, 2),
+    attempts: large ? 120 : 300,
+    maxMs: large ? 25_000 : 20_000,
   };
 }
 
@@ -155,7 +297,7 @@ function writeOptions(o: GenerateOptions): void {
   $<HTMLInputElement>('walls').checked = !!o.walls;
   $<HTMLInputElement>('rose').value = String(o.roseSymbols ?? 2);
   for (const i of form.querySelectorAll<HTMLInputElement>('#rules input')) i.checked = o.rules.includes(i.value as RuleKind);
-  $('rose-row').hidden = !o.rules.includes('rose');
+  syncRows();
 }
 
 function optionsToHash(o: GenerateOptions): string {
@@ -181,58 +323,201 @@ function optionsFromHash(): GenerateOptions | null {
   const rules = (q.get('rules') ?? '').split(',').filter((r): r is RuleKind => RULE_KINDS.includes(r as RuleKind));
   if (!rules.length || !q.get('seed')) return null;
   const [lo, hi] = (q.get('stars') ?? '1-7').split('-').map(Number);
+  const width = clampInt(Number(q.get('w') ?? 6), 3, 20, 6);
+  const height = clampInt(Number(q.get('h') ?? 6), 3, 20, 6);
+  const large = width * height >= 144;
+  const rawMin = q.has('min') ? Number(q.get('min')) : NaN;
+  const rawMax = q.has('max') ? Number(q.get('max')) : NaN;
+  const parsedSeed = parseSeedInput(q.get('seed') ?? '');
+  if (parsedSeed === undefined) return null;
   return {
-    width: Number(q.get('w') ?? 6),
-    height: Number(q.get('h') ?? 6),
+    width,
+    height,
     rules,
-    stars: [lo, hi ?? lo],
+    stars: normalizeStars(lo, Number.isFinite(hi) ? hi : lo),
     mask: q.get('mask') === '1' ? 'symmetric' : 'rect',
     walls: q.get('walls') === '1',
-    roseSymbols: Number(q.get('rose') ?? 2),
-    seed: Number(q.get('seed')),
-    attempts: 300,
-    ...(q.has('min') ? { minSize: Number(q.get('min')) } : {}),
-    ...(q.has('max') ? { maxSize: Number(q.get('max')) } : {}),
+    roseSymbols: clampInt(Number(q.get('rose') ?? 2), 1, 4, 2),
+    seed: parsedSeed,
+    attempts: large ? 120 : 300,
+    maxMs: large ? 25_000 : 20_000,
+    ...(Number.isInteger(rawMin) && rawMin >= 1 && rawMin <= 400 ? { minSize: rawMin } : {}),
+    ...(Number.isInteger(rawMax) && rawMax >= 1 && rawMax <= 400 ? { maxSize: rawMax } : {}),
   };
 }
 
 // -- generation ------------------------------------------------------------------
 
-function startGenerate(opts: GenerateOptions, scrollUp = false): void {
-  if (worker) worker.terminate();
-  worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
-  genBtn.disabled = true;
+function setGeneratingButtons(busy: boolean, message = ''): void {
+  genBtn.disabled = busy;
+  genRandomBtn.disabled = busy;
+  genBanner.hidden = !busy;
+  genBannerText.textContent = busy ? message : '';
+}
+
+function cancelGeneration(): void {
+  if (!isGenerating()) return;
+  stopActiveWorkers();
+  lastGenAttempt = 0;
+  setGeneratingButtons(false);
+  genStatus.textContent = '';
+  refreshStatus();
+}
+genCancelBtn.addEventListener('click', cancelGeneration);
+
+type DoneWorkerMsg = Extract<WorkerOut, { type: 'result' }>;
+
+function starDistance(got: number, lo: number, hi: number): number {
+  if (got < lo) return lo - got;
+  if (got > hi) return got - hi;
+  return 0;
+}
+
+function startGenerate(
+  opts: GenerateOptions,
+  scrollUp = false,
+  trueRandomRetries = 0,
+): void {
+  stopActiveWorkers();
+  const runId = ++genRunId;
+  lastGenAttempt = 0;
+  lastGenSummary = null;
+  setGeneratingButtons(true, M.generating);
   genStatus.textContent = M.generating;
   const t0 = Date.now();
-  worker.onmessage = (ev: MessageEvent<WorkerOut>) => {
-    const m = ev.data;
-    if (m.type === 'progress') {
-      genStatus.textContent = M.generatingAttempt(m.attempt);
-      return;
-    }
-    genBtn.disabled = false;
-    if (m.type === 'none') {
-      genStatus.textContent = '';
-      warn(M.warnNoPuzzle);
-      return;
-    }
-    genStatus.textContent = M.generatedIn(((Date.now() - t0) / 1000).toFixed(1), m.seed);
-    const shared = { ...opts, seed: m.seed };
+  const applyDone = (usedOpts: GenerateOptions, m: DoneWorkerMsg, startTime: number) => {
+    const seconds = ((Date.now() - startTime) / 1000).toFixed(1);
+    lastGenSummary = { seconds, seed: m.seed };
+    genStatus.textContent = M.generatedIn(seconds, m.seed);
+    const shared = { ...usedOpts, seed: m.seed };
+    writeOptions(shared);
     history.replaceState(null, '', optionsToHash(shared));
     loadPuzzle(m.puzzle, Int32Array.from(m.solution), m.analysis.stars, m.analysis.difficulty);
-    // asked for from the form at the bottom of a phone screen: bring the new window into view
     if (scrollUp) window.scrollTo({ top: 0, behavior: 'smooth' });
     saveLast({ puzzle: m.puzzle, solution: m.solution, stars: m.analysis.stars, difficulty: m.analysis.difficulty, hash: location.hash });
-    // The requested difficulty was not reached: say so instead of passing the
-    // closest miss off as what was asked for.
-    const [lo, hi] = opts.stars ?? [1, 7];
+    const [lo, hi] = usedOpts.stars ?? [1, 7];
     if (m.missed) warn(M.warnStarsMissed(lo, hi, m.analysis.stars), M.warnStarsMissedTitle);
   };
-  worker.onerror = (e) => {
-    genBtn.disabled = false;
-    genStatus.textContent = M.error(e.message);
+
+  const pool = maxWorkerPool();
+  const starLo = opts.stars?.[0] ?? 1;
+  const explicitSeed = opts.seed !== undefined;
+  const raceTrueRandom = !explicitSeed && trueRandomRetries > 0;
+  const raceManualSeeds = !explicitSeed && !raceTrueRandom && (starLo >= 4 || opts.width * opts.height >= 64);
+  const lanes = raceTrueRandom
+    ? Math.min(pool, trueRandomRetries + 1)
+    : raceManualSeeds
+      ? Math.min(pool, 3)
+      : 1;
+
+  let pending = lanes;
+  let remainingRandom = raceTrueRandom ? Math.max(0, trueRandomRetries + 1 - lanes) : 0;
+  let bestFallback: { opts: GenerateOptions; msg: DoneWorkerMsg; dist: number } | null = null;
+  let lastError: string | null = null;
+
+  const finalizeIfDone = () => {
+    if (runId !== genRunId || pending > 0) return;
+    setGeneratingButtons(false);
+    lastGenAttempt = 0;
+    if (bestFallback) {
+      applyDone(bestFallback.opts, bestFallback.msg, t0);
+      return;
+    }
+    if (lastError) {
+      genStatus.textContent = M.error(lastError);
+      refreshStatus();
+      warn(M.error(lastError));
+      return;
+    }
+    genStatus.textContent = '';
+    refreshStatus();
+    warn(M.warnNoPuzzle);
   };
-  worker.postMessage({ type: 'generate', opts } satisfies WorkerIn);
+
+  const launchLane = (laneOpts: GenerateOptions) => {
+    const w = acquireWorker();
+    const jobId = nextJobId++;
+    activeWorkers.push(w);
+    const large = laneOpts.width * laneOpts.height >= 144;
+    const payload: GenerateOptions = {
+      ...laneOpts,
+      maxMs: laneOpts.maxMs ?? (large ? 25_000 : 20_000),
+    };
+
+    const handleFinish = (terminate: boolean) => {
+      releaseWorker(w, terminate);
+      if (runId !== genRunId) return;
+      if (remainingRandom > 0) {
+        remainingRandom--;
+        launchLane(buildTrueRandomOptions(opts.stars ?? [1, 7]));
+        return;
+      }
+      pending--;
+      finalizeIfDone();
+    };
+
+    w.onmessage = (ev: MessageEvent<WorkerOut>) => {
+      const m = ev.data;
+      if (runId !== genRunId || m.jobId !== jobId) return;
+      if (m.type === 'progress') {
+        if (m.attempt > lastGenAttempt) {
+          lastGenAttempt = m.attempt;
+          const progressText = M.generatingAttempt(lastGenAttempt);
+          genStatus.textContent = progressText;
+          genBannerText.textContent = progressText;
+        }
+        return;
+      }
+      if (m.type === 'result' && !m.missed) {
+        // Exact hit! Keep the winning worker warm and abort all slower sibling racers.
+        releaseWorker(w, false);
+        stopActiveWorkers();
+        setGeneratingButtons(false);
+        lastGenAttempt = 0;
+        applyDone(laneOpts, m, t0);
+        return;
+      }
+      if (m.type === 'result' && m.missed) {
+        const [lo, hi] = laneOpts.stars ?? [1, 7];
+        const dist = starDistance(m.analysis.stars, lo, hi);
+        if (!bestFallback || dist < bestFallback.dist) {
+          bestFallback = { opts: laneOpts, msg: m, dist };
+        }
+        handleFinish(false);
+        return;
+      }
+      if (m.type === 'error') {
+        lastError = m.message;
+        handleFinish(true);
+        return;
+      }
+      handleFinish(false);
+    };
+
+    const onWorkerFailure = (msg: string) => {
+      if (runId !== genRunId) return;
+      lastError = msg;
+      handleFinish(true);
+    };
+    w.onerror = (e) => onWorkerFailure(e.message || M.genFailed);
+    w.onmessageerror = () => onWorkerFailure(M.genFailed);
+    w.postMessage({ type: 'generate', jobId, opts: payload } satisfies WorkerIn);
+  };
+
+  for (let i = 0; i < lanes; i++) {
+    if (raceTrueRandom) {
+      launchLane(i === 0 ? opts : buildTrueRandomOptions(opts.stars ?? [1, 7]));
+    } else if (raceManualSeeds && lanes > 1) {
+      const baseAttempts = opts.attempts ?? (opts.width * opts.height >= 144 ? 120 : 300);
+      launchLane({
+        ...opts,
+        seed: Math.floor(Math.random() * 0xffffffff),
+        attempts: Math.max(40, Math.ceil(baseAttempts / lanes)),
+      });
+    } else {
+      launchLane(opts);
+    }
+  }
 }
 
 // -- persistence -----------------------------------------------------------------
@@ -278,15 +563,20 @@ let privatePack: PresetPack | null = null;
 let personalPack: PresetPack | null = null;
 let presetEntries: LevelEntry[] = [];
 let levelZones: LevelZone[] = [];
-const progress = readLevelProgress(localStorage);
+function safeStorage(): Storage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+const progress = readLevelProgress(safeStorage());
 const levelsDialog = $<HTMLDialogElement>('levels-dialog');
 const presetStatus = $('preset-status');
 const presetPrev = $<HTMLButtonElement>('preset-prev');
 const presetNext = $<HTMLButtonElement>('preset-next');
 const presetFile = $<HTMLInputElement>('preset-file');
-const communityFile = $<HTMLInputElement>('community-file');
-const communityFilter = $<HTMLInputElement>('community-filter');
-let levelView: 'levels' | 'community' = 'levels';
 let selectedZone = '';
 let selectedChapter: string | null = null;
 
@@ -294,59 +584,114 @@ function presetText(zh: string, en: string, ko: string): string {
   return lang === 'zh' ? zh : lang === 'ko' ? ko : en;
 }
 
-/** Curated Workshop links are discovery-only; they are never counted as playable levels. */
-function renderCommunityBrowser(): void {
-  const results = $('community-results');
-  results.replaceChildren();
-  const query = communityFilter.value.trim().toLocaleLowerCase();
-  let total = 0;
-  for (const group of COMMUNITY_GROUPS) {
-    const items = COMMUNITY_PICKS.filter((pick) => pick.category === group.id &&
-      (pick.title + ' ' + pick.creator + ' ' + pick.description).toLocaleLowerCase().includes(query));
-    if (!items.length) continue;
-    total += items.length;
-    const section = document.createElement('section');
-    section.className = 'community-group';
-    const heading = document.createElement('h3');
-    heading.textContent = presetText(group.zh, group.en, group.ko) + ' (' + items.length + ')';
-    section.append(heading);
-    for (const pick of items) {
-      const card = document.createElement('article');
-      card.className = 'community-card';
-      const details = document.createElement('div');
-      details.className = 'community-card-details';
-      const title = document.createElement('strong');
-      title.textContent = pick.title;
-      const creator = document.createElement('span');
-      creator.className = 'small muted';
-      creator.textContent = presetText('作者：', 'by ', '제작: ') + pick.creator;
-      const description = document.createElement('p');
-      description.className = 'small muted';
-      description.textContent = pick.description;
-      details.append(title, creator, description);
-      const link = document.createElement('a');
-      link.className = 'community-external-link';
-      link.href = workshopUrl(pick);
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      link.textContent = presetText('在 Steam 查看 ↗', 'View on Steam ↗', 'Steam에서 보기 ↗');
-      link.setAttribute('aria-label', pick.title + ' — ' + link.textContent);
-      card.append(details, link);
-      section.append(card);
-    }
-    results.append(section);
+const OFFICIAL_CHAPTER_NAMES: Record<string, readonly [string, string, string]> = {
+  '1-single-shape': ['1 · 单一形状', '1 · Single Shape', '1 · 단일 도형'],
+  '2-shape-bank': ['2 · 形状池', '2 · Shape Bank', '2 · 도형 창고'],
+  '3-gemini-delta': ['3 · 双生与异生', '3 · Gemini & Delta', '3 · 쌍둥이 & 닮지 않은 둘'],
+  '4-slash-pack': ['4 · 玫瑰窗', '4 · Rose Windows', '4 · 장미창'],
+  '5-shape-bank': ['5 · 形状池进阶', '5 · Shape Bank II', '5 · 도형 창고 II'],
+  '6-gemini-delta': ['6 · 双生与异生进阶', '6 · Gemini & Delta II', '6 · 쌍둥이 & 닮지 않은 둘 II'],
+  '7-slash-pack': ['7 · 玫瑰窗进阶', '7 · Rose Windows II', '7 · 장미창 II'],
+  '8-poly': ['8 · 拼块', '8 · Polyomino', '8 · 폴리오미노'],
+  '9-region-size-x': ['9 · 精确', '9 · Precision', '9 · 정밀한 넓이'],
+  '10-same-shape-no-touch': ['10 · 混合', '10 · Mingle Shape', '10 · 어우러진 모양'],
+  '11-mixed-rules': ['11 · 第一区综合', '11 · Zone 1 Mixed', '11 · 구역 1 혼합'],
+  '1-area-numbers': ['1 · 面积', '1 · Area Number', '1 · 넓이의 수'],
+  '2-palisade': ['2 · 围栏', '2 · Palisade', '2 · 울타리'],
+  '3-all-regions-same': ['3 · 相同', '3 · Match', '3 · 일치'],
+  '4-all-regions-different': ['4 · 相异', '4 · Mismatch', '4 · 불일치'],
+  '5-minmax': ['5 · 范围', '5 · Range', '5 · 넓이의 범위'],
+  '6-same-size-no-touch': ['6 · 差异化', '6 · Size Separation', '6 · 넓이 구분'],
+  '7-1SPR': ['7 · 独居', '7 · Solitude', '7 · 유일'],
+  '8-all-rectangles': ['8 · 方块', '8 · Boxy', '8 · 사각틀'],
+  '9-no-rectangles': ['9 · 非方块', '9 · Non-Boxy', '9 · 사각틀 금지'],
+  '10-zone2-mixed': ['10 · 第二区综合', '10 · Zone 2 Mixed', '10 · 구역 2 혼합'],
+  '1-tatami': ['1 · 砖纹', '1 · Bricky', '1 · 벽돌 무늬'],
+  '2-loopy': ['2 · 环纹', '2 · Loopy', '2 · 질긴 고리'],
+  '3-vertex-radar': ['3 · 望塔', '3 · Watchtower', '3 · 감시탑'],
+  '4-difference': ['4 · 差值', '4 · Difference', '4 · 넓이의 차이'],
+  '5-inequality': ['5 · 不等号', '5 · Inequality', '5 · 불평등'],
+  '6-compass': ['6A · 罗盘', '6A · Compass', '6A · 나침반'],
+  '6-compass-main': ['6B · 罗盘主线', '6B · Compass Main', '6B · 나침반 메인'],
+  '7-zone3-mixed': ['7 · 第三区综合', '7 · Zone 3 Mixed', '7 · 구역 3 혼합'],
+  '7-finalboss': ['★ · 终极首领', '★ · Final Boss', '★ · 최종 보스'],
+  '8-endgame': ['8 · 终局谜题', '8 · Endgame', '8 · 엔드게임'],
+};
+
+const BUNDLED_TITLES: Record<string, readonly [string, string, string]> = {
+  'sample-001': ['入门：三列玻璃', 'Intro: Three Panes', '입문: 세 유리창'],
+  'sample-002': ['进深：面积与矩形', 'Step 2: Area & Boxy', '심화: 넓이와 사각틀'],
+};
+
+type PresetStatusState =
+  | { kind: 'loading' }
+  | { kind: 'ready'; count: number }
+  | { kind: 'imported'; count: number }
+  | { kind: 'playing'; key: string }
+  | { kind: 'error'; detail: string };
+let presetStatusState: PresetStatusState = { kind: 'loading' };
+
+function formatZoneName(zone: LevelZone): string {
+  if (zone.key === 'Zone1') return presetText('第一区', 'Zone 1', '구역 1');
+  if (zone.key === 'Zone2') return presetText('第二区', 'Zone 2', '구역 2');
+  if (zone.key === 'Zone3') return presetText('第三区', 'Zone 3', '구역 3');
+  if (zone.key === 'custom:bundled') return presetText('示例关卡', 'Sample Levels', '예시 레벨');
+  if (zone.key === 'custom:private') return presetText('本地私有', 'Private Pack', '개인 팩');
+  return zone.name;
+}
+
+function formatChapterName(name: string): string {
+  const mapped = OFFICIAL_CHAPTER_NAMES[name];
+  if (mapped) return presetText(mapped[0], mapped[1], mapped[2]);
+  if (name === '示例') return presetText('示例', 'Samples', '예시');
+  return name;
+}
+
+function formatLevelShortTitle(entry: LevelEntry): string {
+  if (entry.key.startsWith('betaller:')) {
+    const rawId = entry.level.id.split('/').at(-1) ?? entry.level.id;
+    const cleaned = rawId.replace(/fix\d*$/i, '*');
+    return `#${cleaned}`;
   }
-  if (!total) {
-    const empty = document.createElement('p');
-    empty.className = 'small muted';
-    empty.textContent = presetText('没有匹配的作品', 'No matching picks', '검색 결과가 없습니다');
-    results.append(empty);
+  const bundled = BUNDLED_TITLES[entry.level.id];
+  if (bundled) return presetText(bundled[0], bundled[1], bundled[2]);
+  return entry.level.title || `#${entry.level.id}`;
+}
+
+function formatEntryLabel(entry: LevelEntry): string {
+  const loc = levelLocation(entry);
+  const zoneObj = levelZones.find((z) => z.key === loc.zone);
+  const zoneLabel = zoneObj ? formatZoneName(zoneObj) : loc.zone;
+  const chapterLabel = formatChapterName(loc.chapter);
+  const titleLabel = formatLevelShortTitle(entry);
+  if (entry.key.startsWith('betaller:')) {
+    return `${zoneLabel} / ${chapterLabel} / ${titleLabel}`;
   }
-  $('community-match-count').textContent = presetText(
-    '展示 ' + total + ' / ' + COMMUNITY_PICKS.length + ' 个社区作品',
-    'Showing ' + total + ' of ' + COMMUNITY_PICKS.length + ' community picks',
-    COMMUNITY_PICKS.length + '개 중 ' + total + '개 표시',
-  );
+  return `${zoneLabel} / ${titleLabel}`;
+}
+
+function renderPresetStatus(): void {
+  const st = presetStatusState;
+  if (st.kind === 'loading') {
+    presetStatus.textContent = presetText('正在加载关卡…', 'Loading levels…', '레벨 로딩 중…');
+  } else if (st.kind === 'ready') {
+    presetStatus.textContent = presetText(
+      `已内置 ${st.count} 道 Glimmith 关卡，可离线游玩`,
+      `${st.count} Glimmith puzzles ready offline`,
+      `글리미스 퍼즐 ${st.count}개를 오프라인으로 플레이할 수 있습니다`,
+    );
+  } else if (st.kind === 'imported') {
+    presetStatus.textContent = presetText(
+      `已导入并离线保存 ${st.count} 关`,
+      `Imported and saved ${st.count} puzzles offline`,
+      `${st.count}개 퍼즐을 오프라인에 저장했습니다`,
+    );
+  } else if (st.kind === 'playing') {
+    const entry = presetEntries.find((e) => e.key === st.key);
+    presetStatus.textContent = entry ? formatEntryLabel(entry) : '';
+  } else {
+    presetStatus.textContent = st.detail;
+  }
 }
 
 /** Hypothesis marks remain in memory until accepted. Leaving a level drops them. */
@@ -374,14 +719,28 @@ function countComplete(entries: readonly LevelEntry[]): number {
   return chapterProgress(entries.map((entry) => entry.key), progress.completed);
 }
 
+function entryOrigin(key: string): string {
+  return key.split(':')[0] ?? '';
+}
+
+function adjacentPresetIndex(delta: -1 | 1): number {
+  const index = presetEntries.findIndex((e) => e.key === current?.presetKey);
+  if (index < 0) return -1;
+  const target = index + delta;
+  if (target < 0 || target >= presetEntries.length) return -1;
+  // Stay within the same pack/campaign (don't jump from Zone 3 Endgame into sample/personal packs).
+  if (entryOrigin(presetEntries[target].key) !== entryOrigin(presetEntries[index].key)) return -1;
+  return target;
+}
+
 /** Update completion and navigation without rebuilding/sorting the full level catalog. */
 function refreshCurrentPresetUi(): void {
   const index = presetEntries.findIndex((e) => e.key === current?.presetKey);
-  presetPrev.disabled = index <= 0;
-  presetNext.disabled = index < 0 || index >= presetEntries.length - 1;
+  presetPrev.disabled = adjacentPresetIndex(-1) < 0;
+  presetNext.disabled = adjacentPresetIndex(1) < 0;
   $('preset-current').textContent = index < 0
     ? presetText('尚未选择关卡', 'No level selected', '선택한 레벨 없음')
-    : `${presetEntries[index].label} · ${progress.completed.has(presetEntries[index].key)
+    : `${formatEntryLabel(presetEntries[index])} · ${progress.completed.has(presetEntries[index].key)
       ? presetText('✓ 已完成', '✓ Completed', '✓ 완료')
       : presetText('○ 未完成', '○ Not completed', '○ 미완료')}`;
 }
@@ -395,7 +754,9 @@ function rebuildPresetCatalog(): void {
   if (personalPack) packs.push({ origin: 'personal', pack: personalPack });
   const all = packs.flatMap(({ origin, pack }) =>
     pack.levels.map((level): LevelEntry => ({
-      key: `${origin}:${level.id}`,
+      // Personal imports use puzzle content hash in the key so re-importing another pack
+      // never collides on default `local-1` completion keys.
+      key: origin === 'personal' ? `personal:${puzzleKey(level.puzzle)}:${level.id}` : `${origin}:${level.id}`,
       label: `${pack.name} / ${level.chapter ? level.chapter + ' / ' : ''}${level.title}`,
       level,
       packName: pack.name,
@@ -408,11 +769,12 @@ function rebuildPresetCatalog(): void {
 function refreshPresetUi(): void {
   $('preset-heading').textContent = presetText('关卡模式', 'Level mode', '스테이지 모드');
   $('preset-intro').textContent = presetText(
-    '按 Zone 和章节挑选关卡；完成情况自动保存在此设备。随机生成器在下方高级工具中。',
-    'Browse zones and chapters. Your completed levels stay saved on this device.',
-    '구역과 챕터별로 퍼즐을 고르세요. 완료 기록은 이 기기에 저장됩니다.',
+    '按分区和章节挑选官方关卡，完成情况自动保存在此设备。随机谜题请前往顶部“生成器”。',
+    'Browse official zones and chapters. Your completed levels stay saved on this device.',
+    '구역과 챕터별로 공식 퍼즐을 고르세요. 완료 기록은 이 기기에 저장됩니다.',
   );
   $('levels-entry-label').textContent = presetText('关卡', 'Levels', '레벨');
+  $('levels-entry').title = presetText('选择关卡', 'Levels', '레벨 선택');
   $('settings-title').textContent = presetText('设置', 'Settings', '설정');
   $('settings-entry-label').textContent = presetText('设置', 'Settings', '설정');
   $('settings-entry').setAttribute('aria-label', $('settings-title').textContent || 'Settings');
@@ -427,8 +789,9 @@ function refreshPresetUi(): void {
     'Applies instantly without resetting the puzzle. Saved for next time.',
     '퍼즐을 다시 시작하지 않고 즉시 적용되며 선택이 저장됩니다.',
   );
-  $('settings-error-label').textContent = presetText('错误提示', 'Show errors', '오류 표시');
-  $('settings-close').setAttribute('aria-label', presetText('关闭设置', 'Close settings', '설정 닫기'));
+  const closeSettingsLabel = presetText('关闭设置', 'Close settings', '설정 닫기');
+  $('settings-close').setAttribute('aria-label', closeSettingsLabel);
+  $('settings-close').title = closeSettingsLabel;
   $('tips-title').textContent = presetText('推理技巧大全', 'Solving guide', '풀이 가이드');
   $('tips-close').setAttribute('aria-label', presetText('关闭技巧', 'Close tips', '팁 닫기'));
   $('tips-close').title = $('tips-close').getAttribute('aria-label') || '';
@@ -438,45 +801,18 @@ function refreshPresetUi(): void {
   $('levels-title').textContent = presetText('关卡选择', 'Select a level', '레벨 선택');
   $('levels-back').textContent = presetText('← 章节', '← Chapters', '← 챕터');
   $('levels-legend').textContent = presetText('✓ 已完成 · ○ 未完成 · ◆ 当前关卡', '✓ Completed · ○ Not completed · ◆ Current', '✓ 완료 · ○ 미완료 · ◆ 현재');
-  $('preset-open').textContent = presetText('选择 Zone / 章节 / 关卡', 'Browse zones / chapters / levels', '구역 / 챕터 / 레벨 선택');
+  $('preset-open').textContent = presetText('选择分区 / 章节 / 关卡', 'Browse zones / chapters / levels', '구역 / 챕터 / 레벨 선택');
   $('preset-import-label').textContent = presetText('导入本地 JSON 关卡包', 'Import a local JSON pack', '로컬 JSON 퍼즐 팩 가져오기');
-  $('levels-view-builtins').textContent = presetText('可玩关卡', 'Playable levels', '플레이 가능');
-  $('levels-view-community').textContent = presetText('社区精选 · 20', 'Workshop picks · 20', '워크숍 추천 · 20');
-  $('community-intro').textContent = presetText(
-    '精选 20 个真实的 Glimmith 玩家作品，点击查看作者的 Steam 创意工坊页面。此列表不包含可直接游玩的关卡数据。',
-    'Explore 20 genuine Glimmith Workshop creations. Links open their creators\' Steam pages; puzzle files are not bundled.',
-    '실제 Glimmith 워크숍 작품 20개를 소개합니다. 링크로 Steam 창작마당에서 확인할 수 있으며 퍼즐 파일은 포함되지 않습니다.',
-  );
-  $('community-search-label').textContent = presetText('搜索作品或作者', 'Search titles or creators', '제목 또는 제작자 검색');
-  communityFilter.placeholder = presetText('搜索 20 个作品…', 'Search 20 picks…', '20개 작품 검색…');
-  $('community-import-label').textContent = presetText('导入兼容的 JSON 关卡包', 'Import a compatible JSON pack', '호환 JSON 퍼즐 팩 가져오기');
-  $('community-import-note').textContent = presetText(
-    'Steam 订阅并不会自动导入这里。仅可导入获得授权且已转换为 Pane-by-Pane 格式的 JSON。',
-    'Steam subscriptions do not import into Pane-by-Pane. Only compatible JSON with permission to use the puzzle data can be imported.',
-    'Steam 구독은 자동으로 가져오지 않습니다. 사용 권한을 얻은 호환 JSON 퍼즐만 가져오세요.',
-  );
-  $('generator-heading').textContent = presetText('高级工具：随机生成关卡', 'Advanced: Generate random puzzles', '고급: 무작위 퍼즐 만들기');
   presetPrev.textContent = presetText('← 上一关', '← Previous', '← 이전');
   presetNext.textContent = presetText('下一关 →', 'Next →', '다음 →');
 
   refreshCurrentPresetUi();
   updateHypothesisUi();
-  if (!presetEntries.length) {
-    presetStatus.textContent = presetText('正在加载关卡…', 'Loading levels…', '레벨 로딩 중…');
-  }
+  renderPresetStatus();
   if (levelsDialog.open) renderLevelBrowser();
 }
 
 function renderLevelBrowser(): void {
-  const community = levelView === 'community';
-  $('levels-view-builtins').setAttribute('aria-pressed', String(!community));
-  $('levels-view-community').setAttribute('aria-pressed', String(community));
-  $('level-bundled-panel').hidden = community;
-  $('community-panel').hidden = !community;
-  if (community) {
-    renderCommunityBrowser();
-    return;
-  }
   const zoneButtons = $('level-zones');
   const chapterList = $('level-chapters');
   const tiles = $('level-grid');
@@ -508,7 +844,7 @@ function renderLevelBrowser(): void {
     const btn = document.createElement('button');
     btn.type = 'button';
     const allDone = row.count > 0 && complete === row.count;
-    btn.textContent = `${allDone ? '✓ ' : ''}${row.name} (${complete}/${row.count})`;
+    btn.textContent = `${allDone ? '✓ ' : ''}${formatZoneName(row)} (${complete}/${row.count})`;
     btn.classList.toggle('is-complete', allDone);
     btn.setAttribute('aria-pressed', String(row.key === zone.key));
     btn.addEventListener('click', () => {
@@ -524,7 +860,7 @@ function renderLevelBrowser(): void {
   chapterList.hidden = !!chapter;
   tiles.hidden = !chapter;
   if (!chapter) {
-    title.textContent = zone.name;
+    title.textContent = formatZoneName(zone);
     subprogress.textContent = presetText('选择章节', 'Choose a chapter', '챕터 선택');
     for (const row of zone.chapters) {
       const done = countComplete(row.levels);
@@ -534,7 +870,7 @@ function renderLevelBrowser(): void {
       const allDone = row.levels.length > 0 && done === row.levels.length;
       btn.classList.toggle('is-complete', allDone);
       const name = document.createElement('strong');
-      name.textContent = `${allDone ? '✦ ' : ''}${row.name}`;
+      name.textContent = `${allDone ? '✦ ' : ''}${formatChapterName(row.name)}`;
       const count = document.createElement('span');
       count.className = 'level-count';
       count.textContent = allDone
@@ -558,7 +894,7 @@ function renderLevelBrowser(): void {
     }
     return;
   }
-  title.textContent = chapter.name;
+  title.textContent = formatChapterName(chapter.name);
   const finished = chapter.levels.length > 0 && countComplete(chapter.levels) === chapter.levels.length;
   subprogress.textContent = `${countComplete(chapter.levels)} / ${chapter.levels.length}`;
   $('chapter-complete').hidden = !finished;
@@ -573,7 +909,9 @@ function renderLevelBrowser(): void {
     if (completed) btn.classList.add('is-complete');
     if (row.key === current?.presetKey) btn.classList.add('is-current');
     const name = document.createElement('strong');
-    name.textContent = '#' + row.level.id.split('/').at(-1);
+    const shortTitle = formatLevelShortTitle(row);
+    name.textContent = shortTitle;
+    name.title = row.level.id;
     const state = document.createElement('small');
     state.textContent = completed
       ? presetText('✓ 已完成', '✓ Complete', '✓ 완료')
@@ -583,8 +921,10 @@ function renderLevelBrowser(): void {
     const rating = document.createElement('small');
     rating.className = 'level-difficulty';
     rating.textContent = row.level.stars ? `★ ${row.level.stars}` : '☆ 0';
-    rating.title = M.difficultyLabel(String(row.level.stars), String(row.level.difficulty));
-    btn.setAttribute('aria-label', `${row.label}, ${rating.title}, ${state.textContent}`);
+    rating.title = row.level.difficulty === row.level.stars
+      ? formatDifficultyBadge(row.level.stars, lang) || `${row.level.stars}★`
+      : M.difficultyLabel(String(row.level.stars), String(row.level.difficulty));
+    btn.setAttribute('aria-label', `${formatEntryLabel(row)}, ${rating.title}, ${state.textContent}`);
     btn.append(name, rating, state);
     btn.addEventListener('click', () => {
       const index = presetEntries.findIndex((e) => e.key === row.key);
@@ -599,14 +939,14 @@ function openLevelBrowser(): void {
   const key = current?.presetKey ?? progress.recent;
   const entry = presetEntries.find((e) => e.key === key);
   if (entry) {
-    levelView = 'levels';
     const location = levelLocation(entry);
     selectedZone = location.zone;
     selectedChapter = `${location.zone}/${location.chapter}`;
   }
   renderLevelBrowser();
-  // Do not leave Settings underneath the level picker on Android.
+  // Do not leave Settings or Generator underneath the level picker on Android.
   if (settingsDialog.open) settingsDialog.close();
+  if (generatorDialog.open) generatorDialog.close();
   if (!levelsDialog.open) levelsDialog.showModal();
 }
 
@@ -614,31 +954,25 @@ function playPreset(index: number): void {
   const entry = presetEntries[index];
   if (!entry) return;
   if (settingsDialog.open) settingsDialog.close();
-  if (worker) {
-    worker.terminate();
-    worker = null;
-    genBtn.disabled = false;
+  if (generatorDialog.open) generatorDialog.close();
+  if (isGenerating()) {
+    stopActiveWorkers();
+    lastGenAttempt = 0;
+    setGeneratingButtons(false);
+    genStatus.textContent = '';
   }
+  lastWasTrueRandom = false;
   const { puzzle, solution, stars, difficulty } = entry.level;
   history.replaceState(null, '', location.pathname + location.search);
   progress.recent = entry.key;
-  saveLevelProgress(localStorage, progress);
+  saveLevelProgress(safeStorage(), progress);
   loadPuzzle(puzzle, Int32Array.from(solution), stars, difficulty, entry.key);
   saveLast({ puzzle, solution, stars, difficulty, hash: '', presetKey: entry.key });
-  presetStatus.textContent = entry.label;
+  presetStatusState = { kind: 'playing', key: entry.key };
   refreshPresetUi();
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-$('levels-view-builtins').addEventListener('click', () => {
-  levelView = 'levels';
-  renderLevelBrowser();
-});
-$('levels-view-community').addEventListener('click', () => {
-  levelView = 'community';
-  renderLevelBrowser();
-});
-communityFilter.addEventListener('input', renderCommunityBrowser);
 $('levels-entry').addEventListener('click', openLevelBrowser);
 $('preset-open').addEventListener('click', openLevelBrowser);
 $('levels-close').addEventListener('click', () => levelsDialog.close());
@@ -657,26 +991,30 @@ levelsDialog.addEventListener('cancel', (event) => {
     renderLevelBrowser();
   }
 });
-presetPrev.addEventListener('click', () => playPreset(presetEntries.findIndex((e) => e.key === current?.presetKey) - 1));
-presetNext.addEventListener('click', () => playPreset(presetEntries.findIndex((e) => e.key === current?.presetKey) + 1));
+presetPrev.addEventListener('click', () => {
+  const target = adjacentPresetIndex(-1);
+  if (target >= 0) playPreset(target);
+});
+presetNext.addEventListener('click', () => {
+  const target = adjacentPresetIndex(1);
+  if (target >= 0) playPreset(target);
+});
 async function importLocalPack(input: HTMLInputElement): Promise<void> {
   const file = input.files?.[0];
   if (!file) return;
   try {
-    if (file.size > 20 * 1024 * 1024) throw new Error('JSON file exceeds 20 MiB');
+    if (file.size > 20 * 1024 * 1024) throw new Error(M.fileTooLarge);
     const pack = parsePresetPack(JSON.parse(await file.text()), file.name.endsWith('.json') ? file.name.slice(0, -5) : file.name);
     await savePersonalPack(pack);
     personalPack = pack;
     rebuildPresetCatalog();
-    levelView = 'levels';
+    if (current?.presetKey?.startsWith('personal:') && !presetEntries.some((e) => e.key === current?.presetKey)) {
+      current.presetKey = undefined;
+    }
     selectedZone = 'custom:personal';
     selectedChapter = null;
+    presetStatusState = { kind: 'imported', count: pack.levels.length };
     refreshPresetUi();
-    presetStatus.textContent = presetText(
-      '已导入并离线保存 ' + pack.levels.length + ' 关',
-      'Imported and saved ' + pack.levels.length + ' puzzles offline',
-      pack.levels.length + '개 퍼즐을 오프라인에 저장했습니다',
-    );
   } catch (err) {
     warn(presetText('导入失败：', 'Import failed: ', '가져오기 실패: ') + (err instanceof Error ? err.message : String(err)));
   } finally {
@@ -684,52 +1022,53 @@ async function importLocalPack(input: HTMLInputElement): Promise<void> {
   }
 }
 presetFile.addEventListener('change', () => void importLocalPack(presetFile));
-communityFile.addEventListener('change', () => void importLocalPack(communityFile));
 
 async function initPresets(openOnFirstVisit = false): Promise<void> {
-  try {
-    const response = await fetch('./presets/glimmith.json');
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    bundledPack = parsePresetPack(await response.json(), '内置关卡');
-  } catch (err) {
-    presetStatus.textContent = `Bundled presets unavailable: ${err instanceof Error ? err.message : String(err)}`;
-  }
-  // Build-time generated puzzle bundle (fetched from Betaller, available offline in APK).
-  // Missing in a source-only checkout until scripts/pull-betaller-puzzles.sh runs.
-  try {
-    const response = await fetch('./presets/betaller.json');
-    if (response.ok) {
-      betallerPack = parsePresetPack(await response.json(), 'Glimmith');
-    }
-  } catch (err) {
-    presetStatus.textContent = `Glimmith presets unavailable: ${err instanceof Error ? err.message : String(err)}`;
-  }
-  // Optional local-only bundled data. This file is gitignored and never published.
-  try {
-    const privateResponse = await fetch('./presets/private.json');
-    if (privateResponse.ok) privatePack = parsePresetPack(await privateResponse.json(), '本地私有预设');
-  } catch (err) {
-    presetStatus.textContent = `Private presets unavailable: ${err instanceof Error ? err.message : String(err)}`;
-  }
-  try {
-    const imported = await readPersonalPack();
-    if (imported) personalPack = parsePresetPack(imported);
-  } catch (err) {
-    presetStatus.textContent = `Local presets unavailable: ${err instanceof Error ? err.message : String(err)}`;
-  }
+  const fetchPack = async (url: string, fallbackName: string, verifySolutions: boolean): Promise<PresetPack | null> => {
+    const response = await fetch(url);
+    if (!response.ok) return null;
+    return parsePresetPack(await response.json(), fallbackName, { verifySolutions });
+  };
+  const [bundledRes, betallerRes, privateRes, personalRes] = await Promise.allSettled([
+    fetchPack('./presets/glimmith.json', 'Sample Levels', false),
+    fetchPack('./presets/betaller.json', 'Glimmith', false),
+    fetchPack('./presets/private.json', 'Private Pack', true),
+    readPersonalPack().then((imported) => (imported ? parsePresetPack(imported) : null)),
+  ]);
+  if (bundledRes.status === 'fulfilled') bundledPack = bundledRes.value;
+  if (betallerRes.status === 'fulfilled') betallerPack = betallerRes.value;
+  if (privateRes.status === 'fulfilled') privatePack = privateRes.value;
+  if (personalRes.status === 'fulfilled') personalPack = personalRes.value;
+
   rebuildPresetCatalog();
-  refreshPresetUi();
-  if (openOnFirstVisit) openLevelBrowser();
   if (betallerPack?.levels.length) {
-    presetStatus.textContent = presetText(
-      `已内置 ${betallerPack.levels.length} 道 Glimmith 关卡，可离线游玩`,
-      `${betallerPack.levels.length} Glimmith puzzles ready offline`,
-      `글리미스 퍼즐 ${betallerPack.levels.length}개를 오프라인으로 플레이할 수 있습니다`,
-    );
+    presetStatusState = { kind: 'ready', count: betallerPack.levels.length };
+  } else if (bundledRes.status === 'rejected' && betallerRes.status === 'rejected') {
+    presetStatusState = { kind: 'error', detail: presetText('预设关卡不可用', 'Presets unavailable', '프리셋을 불러올 수 없습니다') };
+  } else if (presetEntries.length) {
+    presetStatusState = { kind: 'ready', count: presetEntries.length };
+  }
+  refreshPresetUi();
+  if (current?.presetKey) refreshStatus();
+  if (openOnFirstVisit && !current && !document.querySelector('dialog[open]')) {
+    openLevelBrowser();
   }
 }
 
 // -- puzzle screen ----------------------------------------------------------------
+
+function refreshDifficultyDisplay(stars: number, difficulty: number): void {
+  const starsLabel = formatStars(stars);
+  const badge = formatDifficultyBadge(stars, lang);
+  starsEl.textContent = starsLabel;
+  starsEl.title = difficulty === stars
+    ? (badge || `${stars}★`)
+    : M.difficultyLabel(String(stars), String(difficulty));
+  difficultyBadgeEl.textContent = badge;
+  difficultyBadgeEl.hidden = !badge;
+  difficultyBadgeEl.title = starsEl.title;
+  $('goal-stars').textContent = badge ? `${starsLabel} · ${badge}` : M.difficultyLabel(starsLabel, String(difficulty));
+}
 
 function loadPuzzle(p: Puzzle, solution: Int32Array, stars: number, difficulty: number, presetKey?: string): void {
   const ps = new PlayerState(p);
@@ -742,18 +1081,30 @@ function loadPuzzle(p: Puzzle, solution: Int32Array, stars: number, difficulty: 
   }
   // Unsaved hypothetical edits never bleed into the next puzzle.
   hypothesis = null;
-  current = { puzzle: p, solution, engine: createEngine(p), ps, key, presetKey };
-  board.eraser = false;
-  $('eraser').classList.remove('active');
+  current = { puzzle: p, solution, engine: createEngine(p), ps, key, stars, difficulty, presetKey };
+  refreshCurrentPresetUi();
+  refreshColorPicker();
   board.setPuzzle(p, ps);
+  hideSolution();
   updateHypothesisUi();
   resetHint();
-  revealBtn.textContent = M.reveal;
   info.hidden = false;
-  const starsLabel = formatStars(stars);
-  starsEl.textContent = starsLabel;
-  starsEl.title = M.difficultyLabel(String(stars), String(difficulty));
-  $('goal-stars').textContent = M.difficultyLabel(starsLabel, String(difficulty));
+  refreshDifficultyDisplay(stars, difficulty);
+  buildRulesInfo(p);
+  buildGoalBar(p, stars);
+  refreshStatus();
+  if (errorMode.value === 'always') {
+    const v = findViolations(p, ps);
+    board.errors = v.cells;
+    board.errorEdges = v.edges;
+    board.requestDraw();
+  }
+  updateButtons();
+  if (!coachSeen()) showCoach();
+}
+
+/** Full rule explanations inside the goal dialog. */
+function buildRulesInfo(p: Puzzle): void {
   rulesInfo.replaceChildren();
   const add = (name: string, text: string, extra?: HTMLElement[]) => {
     const div = document.createElement('div');
@@ -774,14 +1125,16 @@ function loadPuzzle(p: Puzzle, solution: Int32Array, stars: number, difficulty: 
       if (lo !== undefined && hi !== undefined && lo === hi) add(M.rule.precision, M.desc.precision(lo));
       else add(M.rule.range, M.desc.range(lo, hi));
     } else if (c.type === 'shapeBank') {
-      const icons = c.shapes.map((k) => {
-        const el = shapeIcon(k);
+      const ordered = [...c.shapes].sort((a, b) => shapeSize(a) - shapeSize(b) || shapeName(a).localeCompare(shapeName(b)));
+      const iconFill = getTheme() === 'dark' ? '#e7eef9' : '#374151';
+      const icons = ordered.map((k) => {
+        const el = shapeIcon(k, 9, iconFill);
         el.title = shapeName(k);
         return el;
       });
       add(M.rule.shapeBank, M.desc.shapeBank, icons);
     } else if (c.type === 'rose') {
-      add(M.rule.rose, M.desc.rose(['○', '△', '□', '☆'].slice(0, c.symbolCount).join(' ')));
+      add(M.rule.rose, M.desc.rose(ROSE_GLYPHS.slice(0, c.symbolCount).join(' ')));
     } else if (c.type === 'fenceShape') {
       add(M.rule.fenceShape, M.desc.fenceShape);
     } else if (c.type === 'compass') {
@@ -807,16 +1160,12 @@ function loadPuzzle(p: Puzzle, solution: Int32Array, stars: number, difficulty: 
     }
   }
   if (kinds.has('polyomino')) add(M.rule.polyomino, M.desc.polyomino);
-  if (kinds.has('gemini')) add(M.rule.gemini, M.desc.gemini);
-  if (kinds.has('delta')) add(M.rule.delta, M.desc.delta);
+  if (kinds.has('gemini')) add(M.rule.gemini, M.desc.gemini, [edgeBadgeIcon('gemini', 18)]);
+  if (kinds.has('delta')) add(M.rule.delta, M.desc.delta, [edgeBadgeIcon('delta', 18)]);
   if (kinds.has('inequality')) add(M.rule.inequality, M.desc.inequality);
   if (kinds.has('difference')) add(M.rule.difference, M.desc.difference);
   if (kinds.has('palisade')) add(M.rule.palisade, M.desc.palisade);
   if (kinds.has('watchtower')) add(M.rule.watchtower, M.desc.watchtower);
-  buildGoalBar(p, stars);
-  refreshStatus();
-  updateButtons();
-  if (!coachSeen()) showCoach();
 }
 
 /** The goal strip: one short chip per rule so the goal is in view without opening the dialog. */
@@ -832,19 +1181,36 @@ function buildGoalBar(p: Puzzle, stars: number): void {
     goalBar.append(b);
     return b;
   };
-  chip(formatStars(stars), [], 'stars');
+  const mobileDifficulty = formatDifficultyBadge(stars, lang);
+  const starGlyphSpan = document.createElement('span');
+  starGlyphSpan.className = 'star-glyphs';
+  starGlyphSpan.textContent = formatStars(stars);
+  const starNodes: HTMLElement[] = [starGlyphSpan];
+  if (mobileDifficulty) {
+    const diffSpan = document.createElement('span');
+    diffSpan.className = 'star-diff-label';
+    diffSpan.textContent = mobileDifficulty;
+    starNodes.push(diffSpan);
+  }
+  chip('', starNodes, 'stars');
   // one chip per rule kind, in a fixed order (area first, then shapes, then relations)
   const specs = new Map<string, () => void>();
-  for (const c of p.clues) {
+  for (const c of uniqueRuleClues(p.clues)) {
     if (c.type === 'areaNumber') specs.set('areaNumber', () => chip(M.chip.areaNumber));
     else if (c.type === 'range') {
       const { min, max } = c;
       specs.set('range', () => chip(min !== undefined && min === max ? M.chip.precision(min) : M.chip.range(min, max)));
-    } else if (c.type === 'shapeBank') specs.set('shapeBank', () => chip(M.chip.shapeBank, c.shapes.map((k) => shapeIcon(k, 5, '#f3eee6'))));
-    else if (c.type === 'rose') specs.set('rose', () => chip(M.chip.rose(['○', '△', '□', '☆'].slice(0, c.symbolCount).join(''))));
+    } else if (c.type === 'shapeBank') {
+      const ordered = [...c.shapes].sort((a, b) => shapeSize(a) - shapeSize(b) || shapeName(a).localeCompare(shapeName(b)));
+      const iconFill = getTheme() === 'classic' ? '#374151' : '#f3eee6';
+      specs.set('shapeBank', () => chip(M.chip.shapeBank, ordered.map((k) => shapeIcon(k, 6, iconFill, { horizontal: true, maxHeight: 20 }))));
+    }
+    else if (c.type === 'rose') {
+      specs.set('rose', () => chip(M.chip.rose(ROSE_GLYPHS.slice(0, c.symbolCount).join(''))));
+    }
     else if (c.type === 'polyomino') specs.set('polyomino', () => chip(M.chip.polyomino));
-    else if (c.type === 'gemini') specs.set('gemini', () => chip(M.chip.gemini));
-    else if (c.type === 'delta') specs.set('delta', () => chip(M.chip.delta));
+    else if (c.type === 'gemini') specs.set('gemini', () => chip(M.chip.gemini, [edgeBadgeIcon('gemini', 14)]));
+    else if (c.type === 'delta') specs.set('delta', () => chip(M.chip.delta, [edgeBadgeIcon('delta', 14)]));
     else if (c.type === 'fenceShape') specs.set('fenceShape', () => chip(M.chip.fenceShape));
     else if (c.type === 'compass') specs.set('compass', () => chip(M.chip.compass));
     else if (c.type === 'sizeSeparation') specs.set('sizeSeparation', () => chip(M.chip.sizeSeparation));
@@ -870,7 +1236,7 @@ function buildGoalBar(p: Puzzle, stars: number): void {
 function openGoal(): void {
   if (!current) return;
   dismissCoach();
-  goalDialog.showModal();
+  openModal(goalDialog);
 }
 
 // -- first-visit note ------------------------------------------------------------
@@ -923,7 +1289,7 @@ function refreshStatus(): void {
   if (wasDone !== showDone) board.layout();
   if (c.done && current.presetKey && !board.reveal && !hypothesis) {
     if (completeLevel(progress, current.presetKey)) {
-      saveLevelProgress(localStorage, progress);
+      saveLevelProgress(safeStorage(), progress);
       refreshCurrentPresetUi();
       // The picker is normally closed during play; only refresh it if visible.
       if (levelsDialog.open) renderLevelBrowser();
@@ -976,26 +1342,54 @@ function onChange(): void {
 }
 
 function updateButtons(): void {
-  for (const id of ['undo', 'redo', 'clear', 'undo-mobile', 'redo-mobile', 'reveal']) $<HTMLButtonElement>(id).disabled = !current;
+  for (const id of ['undo', 'redo', 'clear', 'undo-mobile', 'redo-mobile', 'reveal', 'check', 'hint']) $<HTMLButtonElement>(id).disabled = !current;
   if (!current) return;
-  $<HTMLButtonElement>('undo').disabled = !current.ps.canUndo;
-  $<HTMLButtonElement>('redo').disabled = !current.ps.canRedo;
-  $<HTMLButtonElement>('undo-mobile').disabled = !current.ps.canUndo;
-  $<HTMLButtonElement>('redo-mobile').disabled = !current.ps.canRedo;
-  $<HTMLButtonElement>('clear').disabled = current.ps.isEmpty();
+  const revealing = board.reveal !== null;
+  $<HTMLButtonElement>('undo').disabled = !current.ps.canUndo || revealing;
+  $<HTMLButtonElement>('redo').disabled = !current.ps.canRedo || revealing;
+  $<HTMLButtonElement>('undo-mobile').disabled = !current.ps.canUndo || revealing;
+  $<HTMLButtonElement>('redo-mobile').disabled = !current.ps.canRedo || revealing;
+  $<HTMLButtonElement>('clear').disabled = current.ps.isEmpty() || revealing;
+  $<HTMLButtonElement>('check').disabled = revealing || errorMode.value === 'off';
+  $<HTMLButtonElement>('hint').disabled = revealing;
   revealBtn.disabled = hypothesis !== null;
-  $<HTMLButtonElement>('hypothesis').disabled = hypothesis !== null || board.reveal !== null;
+  $<HTMLButtonElement>('hypothesis').disabled = hypothesis !== null || revealing;
 }
 
 // -- wiring --------------------------------------------------------------------------
 
-const bankBox = form.querySelector<HTMLInputElement>('#rules input[value="shapeBank"]')!;
+function conflictMessage(conflict: RuleConflict): string {
+  return {
+    'gemini-sizeSeparation': M.warnGeminiSizeSep,
+    'rose-solitude': M.warnRoseSolitude,
+    'boxy-nonBoxy': M.warnBoxyNonBoxy,
+    'solitude-needs-symbols': M.warnSolitudeNeedsSymbols,
+    'boxy-needs-size': M.warnBoxyNeedsSize,
+    'gemini-mingle': M.warnGeminiMingle,
+    'match-mismatch': M.warnMatchMismatch,
+    'match-shapes': M.warnMatchShapes,
+    'mismatch-gemini': M.warnMismatchGemini,
+    'loopy-needs-size': M.warnLoopyNeedsSize,
+  }[conflict];
+}
+
+const ruleInputs = [...form.querySelectorAll<HTMLInputElement>('#rules input[type="checkbox"]')];
 const roseBox = form.querySelector<HTMLInputElement>('#rules input[value="rose"]')!;
-const syncRows = () => {
+function syncRows(): void {
   $('rose-row').hidden = !roseBox.checked;
-};
-bankBox.addEventListener('change', syncRows);
-roseBox.addEventListener('change', syncRows);
+  const selected = ruleInputs.filter((i) => i.checked).map((i) => i.value as RuleKind);
+  for (const input of ruleInputs) {
+    const candidate = input.value as RuleKind;
+    const conflict = input.checked ? null : pairwiseRuleConflict(selected, candidate);
+    input.disabled = conflict !== null;
+    const label = input.closest('label');
+    if (label) {
+      label.classList.toggle('rule-disabled', conflict !== null);
+      label.title = conflict ? conflictMessage(conflict) : '';
+    }
+  }
+}
+for (const input of ruleInputs) input.addEventListener('change', syncRows);
 syncRows();
 
 form.addEventListener('submit', (e) => {
@@ -1012,24 +1406,44 @@ function generateFromForm(): void {
   }
   const conflict = ruleConflict(o.rules);
   if (conflict) {
-    warn({ 'gemini-sizeSeparation': M.warnGeminiSizeSep, 'rose-solitude': M.warnRoseSolitude, 'boxy-nonBoxy': M.warnBoxyNonBoxy, 'solitude-needs-symbols': M.warnSolitudeNeedsSymbols, 'boxy-needs-size': M.warnBoxyNeedsSize, 'gemini-mingle': M.warnGeminiMingle, 'match-mismatch': M.warnMatchMismatch, 'match-shapes': M.warnMatchShapes, 'mismatch-gemini': M.warnMismatchGemini, 'loopy-needs-size': M.warnLoopyNeedsSize }[conflict]);
+    warn(conflictMessage(conflict));
     return;
   }
+  lastWasTrueRandom = false;
+  if (generatorDialog.open) generatorDialog.close();
   if (settingsDialog.open) settingsDialog.close();
   startGenerate(o, true);
 }
 
-// The finished window offers the next one (same settings, fresh seed) and a share.
+/** Build a truly random puzzle following ONLY the selected difficulty (both size and rules are random). */
+function generateTrueRandom(): void {
+  const num = (id: string) => Number($<HTMLInputElement>(id).value);
+  const stars = normalizeStars(num('starLo'), num('starHi'));
+  const o = buildTrueRandomOptions(stars);
+  lastWasTrueRandom = true;
+  if (generatorDialog.open) generatorDialog.close();
+  if (settingsDialog.open) settingsDialog.close();
+  startGenerate(o, true, 3);
+}
+
+genRandomBtn.addEventListener('click', generateTrueRandom);
+
+// The finished window offers the next one (same settings or another true random, fresh seed) and a share.
 $('done-new').addEventListener('click', () => {
   if (current?.presetKey) {
-    const index = presetEntries.findIndex((entry) => entry.key === current?.presetKey);
-    if (index >= 0 && index + 1 < presetEntries.length) playPreset(index + 1);
+    const nextIdx = adjacentPresetIndex(1);
+    if (nextIdx >= 0) playPreset(nextIdx);
     else openLevelBrowser();
+    return;
+  }
+  if (lastWasTrueRandom) {
+    generateTrueRandom();
     return;
   }
   $<HTMLInputElement>('seed').value = '';
   generateFromForm();
 });
+let shareTimer: number | null = null;
 $('done-share').addEventListener('click', async () => {
   if (current?.presetKey) {
     openLevelBrowser();
@@ -1046,9 +1460,12 @@ $('done-share').addEventListener('click', async () => {
   } catch {
     return; // cancelled, or no clipboard: the address bar still has the link
   }
-  const label = btn.textContent;
   btn.textContent = M.copied;
-  setTimeout(() => (btn.textContent = label), 1500);
+  if (shareTimer !== null) clearTimeout(shareTimer);
+  shareTimer = window.setTimeout(() => {
+    shareTimer = null;
+    btn.textContent = current?.presetKey ? presetText('查看关卡地图', 'Browse levels', '레벨 선택') : M.share;
+  }, 1500);
 });
 
 $('goal-close').addEventListener('click', () => goalDialog.close());
@@ -1056,27 +1473,86 @@ goalDialog.addEventListener('click', (e) => {
   if (e.target === goalDialog) goalDialog.close();
 });
 $('undo').addEventListener('click', () => {
-  if (current?.ps.undo()) onChange();
+  if (!current || board.reveal) return;
+  board.cancelInteraction();
+  if (current.ps.undo()) onChange();
 });
 $('redo').addEventListener('click', () => {
-  if (current?.ps.redo()) onChange();
+  if (!current || board.reveal) return;
+  board.cancelInteraction();
+  if (current.ps.redo()) onChange();
 });
 // A single undo/redo action path for desktop header and the fixed mobile toolbar.
 $('undo-mobile').addEventListener('click', () => $<HTMLButtonElement>('undo').click());
 $('redo-mobile').addEventListener('click', () => $<HTMLButtonElement>('redo').click());
 $('clear').addEventListener('click', () => {
-  if (!current) return;
+  if (!current || board.reveal || current.ps.isEmpty()) return;
+  board.cancelInteraction();
   current.ps.clear();
   onChange();
-  settingsDialog.close();
+  if (settingsDialog.open) settingsDialog.close();
 });
-$('eraser').addEventListener('click', () => {
-  board.eraser = !board.eraser;
-  $('eraser').classList.toggle('active', board.eraser);
-});
+const colorPickerEl = $('color-picker');
+
+function buildColorPicker(): void {
+  colorPickerEl.replaceChildren();
+  const autoBtn = document.createElement('button');
+  autoBtn.type = 'button';
+  autoBtn.className = 'color-swatch color-swatch-auto';
+  autoBtn.dataset.hue = 'auto';
+  autoBtn.title = M.autoColorTitle;
+  autoBtn.setAttribute('aria-label', M.autoColorTitle);
+  autoBtn.textContent = 'A';
+  autoBtn.addEventListener('click', () => selectPaintHue(null));
+  colorPickerEl.appendChild(autoBtn);
+
+  HUES.forEach((hue, index) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'color-swatch';
+    btn.dataset.hue = String(index);
+    const keyHint = index === 9 ? '0' : String(index + 1);
+    const label = `${M.hueNames[index] ?? `#${index + 1}`} (${keyHint})`;
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    btn.style.setProperty('--swatch-color', hue);
+    btn.addEventListener('click', () => selectPaintHue(index));
+    colorPickerEl.appendChild(btn);
+  });
+  refreshColorPicker();
+}
+
+function selectPaintHue(hue: number | null): void {
+  board.selectedHue = hue;
+  refreshColorPicker();
+}
+
+function refreshColorPicker(): void {
+  const pal = boardPalette(getTheme());
+  const buttons = colorPickerEl.querySelectorAll<HTMLButtonElement>('.color-swatch');
+  for (const btn of buttons) {
+    const raw = btn.dataset.hue;
+    if (raw === 'auto') {
+      const active = board.selectedHue === null;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+      btn.textContent = active ? '✓' : 'A';
+    } else {
+      const idx = Number(raw);
+      btn.style.setProperty('--swatch-color', tintedPane(HUES[idx] ?? HUES[0], pal));
+      const active = board.selectedHue === idx;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+      btn.textContent = active ? '✓' : '';
+    }
+  }
+}
+
+buildColorPicker();
 
 $('hypothesis').addEventListener('click', () => {
   if (!current || hypothesis || board.reveal) return;
+  board.cancelInteraction();
   hypothesis = { key: current.key, checkpoint: current.ps.checkpoint() };
   resetHint();
   updateHypothesisUi();
@@ -1085,6 +1561,7 @@ $('hypothesis').addEventListener('click', () => {
 });
 $('hypothesis-commit').addEventListener('click', () => {
   if (!current || !hypothesis || current.key !== hypothesis.key) return;
+  board.cancelInteraction();
   current.ps.commitFrom(hypothesis.checkpoint);
   hypothesis = null;
   updateHypothesisUi();
@@ -1092,20 +1569,24 @@ $('hypothesis-commit').addEventListener('click', () => {
 });
 $('hypothesis-discard').addEventListener('click', () => {
   if (!current || !hypothesis || current.key !== hypothesis.key) return;
+  board.cancelInteraction();
   current.ps.rollbackTo(hypothesis.checkpoint);
   hypothesis = null;
   updateHypothesisUi();
   onChange();
 });
 $('check').addEventListener('click', () => {
-  if (!current) return;
+  if (!current || board.reveal || errorMode.value === 'off') return;
   const v = findViolations(current.puzzle, current.ps);
   board.errors = v.cells;
   board.errorEdges = v.edges;
   board.requestDraw();
   setStatus(M.checkResult(v.cells.size, v.edges.size));
 });
-errorMode.addEventListener('change', () => onChange());
+errorMode.addEventListener('change', () => {
+  try { localStorage.setItem(ERROR_MODE_KEY, errorMode.value); } catch { /* ignore */ }
+  onChange();
+});
 // Hints come in stages: where to look → what follows and why → apply it.
 const hintBtn = $<HTMLButtonElement>('hint');
 function resetHint(): void {
@@ -1124,6 +1605,7 @@ hintBtn.addEventListener('click', () => {
     return;
   }
   if (h?.kind === 'step' && board.hintStage === 2) {
+    board.cancelInteraction();
     const ps = current.ps;
     ps.beginChange();
     if (h.value === 'wall') ps.setEdge(h.edge, WALL);
@@ -1158,6 +1640,7 @@ hintBtn.addEventListener('click', () => {
 });
 function showSolution(): void {
   if (!current) return;
+  board.cancelInteraction();
   board.reveal = solutionView(current.puzzle, current.solution);
   board.setComplete(false);
   resetHint();
@@ -1165,14 +1648,14 @@ function showSolution(): void {
   board.errorEdges = new Set();
   board.requestDraw();
   revealBtn.textContent = M.hideSolution;
-  for (const id of ['eraser', 'check', 'hint']) $<HTMLButtonElement>(id).disabled = true;
+  updateButtons();
   setStatus(M.revealing);
 }
 
 function hideSolution(): void {
   board.reveal = null;
   revealBtn.textContent = M.reveal;
-  for (const id of ['eraser', 'check', 'hint']) $<HTMLButtonElement>(id).disabled = false;
+  updateButtons();
 }
 
 revealBtn.addEventListener('click', () => {
@@ -1183,7 +1666,7 @@ revealBtn.addEventListener('click', () => {
     onChange();
     return;
   }
-  revealDialog.showModal();
+  openModal(revealDialog);
 });
 $('reveal-cancel').addEventListener('click', () => revealDialog.close());
 $('reveal-confirm').addEventListener('click', () => {
@@ -1196,11 +1679,49 @@ revealDialog.addEventListener('click', (e) => {
 
 document.addEventListener('keydown', (e) => {
   if (!current) return;
-  if ((e.metaKey || e.ctrlKey) && e.key === 'z') {
+  const target = e.target as HTMLElement | null;
+  const isEditable = Boolean(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable));
+  const hasDialog = Boolean(document.querySelector('dialog[open]'));
+  const key = e.key.toLowerCase();
+  const code = e.code;
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && (key === 'r' || code === 'KeyR')) {
+    if (!isEditable) e.preventDefault();
+    if (!isEditable && !hasDialog && !board.reveal && !current.ps.isEmpty()) {
+      board.cancelInteraction();
+      current.ps.clear();
+      onChange();
+    }
+    return;
+  }
+  if (isEditable || hasDialog || board.reveal) return;
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && (key === 'z' || code === 'KeyZ')) {
     e.preventDefault();
+    board.cancelInteraction();
     if (e.shiftKey) {
       if (current.ps.redo()) onChange();
     } else if (current.ps.undo()) onChange();
+    return;
+  }
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && (key === 'y' || code === 'KeyY')) {
+    e.preventDefault();
+    board.cancelInteraction();
+    if (current.ps.redo()) onChange();
+    return;
+  }
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if ((e.key >= '1' && e.key <= '9') || (code >= 'Digit1' && code <= 'Digit9')) {
+    const digit = e.key >= '1' && e.key <= '9' ? Number(e.key) : Number(code.slice(5));
+    const idx = digit - 1;
+    if (idx < HUES.length) {
+      e.preventDefault();
+      selectPaintHue(idx);
+    }
+  } else if ((e.key === '0' || code === 'Digit0') && HUES.length >= 10) {
+    e.preventDefault();
+    selectPaintHue(9);
+  } else if (e.key === '`' || code === 'Backquote') {
+    e.preventDefault();
+    selectPaintHue(null);
   }
 });
 
@@ -1237,24 +1758,44 @@ installAndroidBack(navigateBack, (window as Window & { Capacitor?: CapacitorBrid
 
 // -- boot ---------------------------------------------------------------------------------
 
+// Synchronize all localized chrome before the first async fetch resolves.
+refreshPresetUi();
+
 const fromHash = optionsFromHash();
 const last = loadLast();
+let restoredBoot = false;
 if (fromHash && last && last.hash === location.hash) {
-  writeOptions(fromHash);
-  loadPuzzle(...restoredPuzzleArgs(last));
-  genStatus.textContent = `seed ${fromHash.seed}`;
-} else if (fromHash) {
+  try {
+    writeOptions(fromHash);
+    loadPuzzle(...restoredPuzzleArgs(last));
+    if (fromHash.seed !== undefined) {
+      lastGenSummary = { seed: fromHash.seed };
+      genStatus.textContent = `${M.seed} ${fromHash.seed}`;
+    }
+    restoredBoot = true;
+  } catch {
+    try { localStorage.removeItem('pbp:last'); } catch { /* ignore */ }
+  }
+}
+if (!restoredBoot && fromHash) {
   writeOptions(fromHash);
   startGenerate(fromHash);
-} else if (last) {
-  history.replaceState(null, '', last.hash);
-  const o = optionsFromHash();
-  if (o) writeOptions(o);
-  loadPuzzle(...restoredPuzzleArgs(last));
-} else {
+  restoredBoot = true;
+} else if (!restoredBoot && last) {
+  try {
+    if (typeof last.hash === 'string' && last.hash.startsWith('#')) history.replaceState(null, '', last.hash);
+    const o = optionsFromHash();
+    if (o) writeOptions(o);
+    loadPuzzle(...restoredPuzzleArgs(last));
+    restoredBoot = true;
+  } catch {
+    try { localStorage.removeItem('pbp:last'); } catch { /* ignore */ }
+  }
+}
+if (!restoredBoot) {
   // First launch opens the built-in level catalogue rather than generating a random puzzle.
   const intro: GenerateOptions = { width: 7, height: 7, rules: ['shapeBank'], minSize: 2, maxSize: 6, stars: [3, 4], seed: 125, mask: 'symmetric', walls: true, roseSymbols: 2, attempts: 300 };
   writeOptions(intro);
 }
 updateButtons();
-void initPresets(!fromHash && !last);
+void initPresets(!restoredBoot);

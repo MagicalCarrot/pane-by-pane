@@ -21,11 +21,18 @@ export function normalize(pts: readonly Pt[]): Pt[] {
   return out;
 }
 
+function keyFromNormalized(norm: readonly Pt[]): string {
+  let out = '';
+  for (let i = 0; i < norm.length; i++) {
+    if (i > 0) out += ';';
+    out += norm[i][0] + ',' + norm[i][1];
+  }
+  return out;
+}
+
 /** Key of a fixed (already normalized) orientation. */
 export function fixedKey(pts: readonly Pt[]): string {
-  return normalize(pts)
-    .map(([x, y]) => `${x},${y}`)
-    .join(';');
+  return keyFromNormalized(normalize(pts));
 }
 
 const TRANSFORMS: ((p: Pt) => Pt)[] = [
@@ -42,27 +49,42 @@ const TRANSFORMS: ((p: Pt) => Pt)[] = [
 /** Distinct orientations (rotations + reflections) of a shape, normalized. */
 export function orientations(pts: readonly Pt[]): Pt[][] {
   const seen = new Map<string, Pt[]>();
-  for (const t of TRANSFORMS) {
+  for (let ti = 0; ti < TRANSFORMS.length; ti++) {
+    const t = TRANSFORMS[ti];
     const o = normalize(pts.map(t));
-    seen.set(fixedKey(o), o);
+    seen.set(keyFromNormalized(o), o);
   }
   return [...seen.values()];
 }
 
+const CACHE_LIMIT = 25_000;
 const canonCache = new Map<string, ShapeKey>();
 
 /** Canonical key of the free polyomino: lexicographically smallest orientation key. */
 export function canonical(pts: readonly Pt[]): ShapeKey {
-  const fk = fixedKey(pts);
+  const norm0 = normalize(pts);
+  const fk = keyFromNormalized(norm0);
   const hit = canonCache.get(fk);
   if (hit) return hit;
-  let best: string | null = null;
-  for (const o of orientations(pts)) {
-    const k = fixedKey(o);
-    if (best === null || k < best) best = k;
+  let best = fk;
+  for (let ti = 1; ti < TRANSFORMS.length; ti++) {
+    const k = keyFromNormalized(normalize(norm0.map(TRANSFORMS[ti])));
+    if (k < best) best = k;
   }
-  canonCache.set(fk, best!);
-  return best!;
+  if (canonCache.size >= CACHE_LIMIT) canonCache.clear();
+  canonCache.set(fk, best);
+  return best;
+}
+
+const canonKeyCache = new Map<string, ShapeKey>();
+/** Canonicalize a raw shape key string with O(1) memoization. */
+export function canonicalKey(key: string): ShapeKey {
+  let hit = canonKeyCache.get(key);
+  if (hit !== undefined) return hit;
+  hit = canonical(parseKey(key));
+  if (canonKeyCache.size >= CACHE_LIMIT) canonKeyCache.clear();
+  canonKeyCache.set(key, hit);
+  return hit;
 }
 
 export function parseKey(key: string): Pt[] {
@@ -77,6 +99,7 @@ export function shapeSize(key: ShapeKey): number {
   let n = sizeCache.get(key);
   if (n === undefined) {
     n = key.split(';').length;
+    if (sizeCache.size >= CACHE_LIMIT) sizeCache.clear();
     sizeCache.set(key, n);
   }
   return n;
@@ -87,12 +110,16 @@ export function keyOrientations(key: ShapeKey): Pt[][] {
   let o = orientCache.get(key);
   if (!o) {
     o = orientations(parseKey(key));
+    if (orientCache.size >= CACHE_LIMIT) orientCache.clear();
     orientCache.set(key, o);
   }
   return o;
 }
 
+const rectKeyCache = new Map<ShapeKey, boolean>();
 export function isRectangleKey(key: ShapeKey): boolean {
+  let hit = rectKeyCache.get(key);
+  if (hit !== undefined) return hit;
   const pts = parseKey(key);
   let w = 0;
   let h = 0;
@@ -100,7 +127,10 @@ export function isRectangleKey(key: ShapeKey): boolean {
     if (x + 1 > w) w = x + 1;
     if (y + 1 > h) h = y + 1;
   }
-  return w * h === pts.length;
+  hit = w * h === pts.length;
+  if (rectKeyCache.size >= CACHE_LIMIT) rectKeyCache.clear();
+  rectKeyCache.set(key, hit);
+  return hit;
 }
 
 /** Cells of a grid region → shape points. */

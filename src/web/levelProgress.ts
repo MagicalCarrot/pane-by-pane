@@ -9,7 +9,8 @@ export interface LevelProgress {
 type ReadStorage = Pick<Storage, 'getItem'>;
 type WriteStorage = Pick<Storage, 'setItem'>;
 
-export function readLevelProgress(storage: ReadStorage): LevelProgress {
+export function readLevelProgress(storage?: ReadStorage | null): LevelProgress {
+  if (!storage) return { completed: new Set(), recent: null };
   try {
     const raw = storage.getItem(LEVEL_PROGRESS_KEY);
     if (!raw) return { completed: new Set(), recent: null };
@@ -26,7 +27,8 @@ export function readLevelProgress(storage: ReadStorage): LevelProgress {
   }
 }
 
-export function saveLevelProgress(storage: WriteStorage, state: LevelProgress): boolean {
+export function saveLevelProgress(storage: WriteStorage | null | undefined, state: LevelProgress): boolean {
+  if (!storage) return false;
   try {
     storage.setItem(LEVEL_PROGRESS_KEY, JSON.stringify({
       version: 1,

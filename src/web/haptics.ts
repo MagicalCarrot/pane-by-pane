@@ -51,7 +51,7 @@ export class Haptics {
     this.stage = stage;
     this.canvas = canvas;
     if (typeof navigator === 'undefined') return;
-    if ('switch' in HTMLInputElement.prototype && navigator.maxTouchPoints > 0) {
+    if (typeof HTMLInputElement !== 'undefined' && 'switch' in HTMLInputElement.prototype && navigator.maxTouchPoints > 0) {
       const sw = document.createElement('input');
       sw.type = 'checkbox';
       sw.setAttribute('switch', '');

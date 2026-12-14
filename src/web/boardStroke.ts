@@ -24,10 +24,13 @@ export function paintCellsOnStroke(grid: Grid, pad: number, cell: number, from: 
   return out;
 }
 
-/** A valid interior border within finger tolerance; never an outer frame or hole. */
+/** A valid interior border within tolerance; never an outer frame or hole.
+ *  `edgeMargin` (0..0.45) trims both ends of each edge segment so overshooting
+ *  slightly past a corner onto an adjacent cell does not trigger that cell's border. */
 export function nearestBorder(
   grid: Grid, pad: number, cell: number, point: BoardPoint, tolerance: number,
   direction: 'vertical' | 'horizontal' | null = null,
+  edgeMargin = 0,
 ): number {
   const x = (point[0] - pad) / cell, y = (point[1] - pad) / cell;
   if (x < 0 || y < 0 || x >= grid.w || y >= grid.h) return -1;
@@ -38,11 +41,13 @@ export function nearestBorder(
   const horizontalDist = Math.min(fy, 1 - fy) * cell;
   const c = row * grid.w + col;
   const vertical = () => {
+    if (edgeMargin > 0 && (fy < edgeMargin || fy > 1 - edgeMargin)) return -1;
     const other = fx < 0.5 ? c - 1 : c + 1;
     if ((fx < 0.5 && col === 0) || (fx >= 0.5 && col === grid.w - 1)) return -1;
     return edgeBetween(grid, c, other);
   };
   const horizontal = () => {
+    if (edgeMargin > 0 && (fx < edgeMargin || fx > 1 - edgeMargin)) return -1;
     const other = fy < 0.5 ? c - grid.w : c + grid.w;
     if ((fy < 0.5 && row === 0) || (fy >= 0.5 && row === grid.h - 1)) return -1;
     return edgeBetween(grid, c, other);
@@ -63,20 +68,36 @@ export function nearestBorder(
   return -1;
 }
 
+export type StrokeAxis = 'vertical' | 'horizontal';
+
 /** Return consecutive line segments without duplicate toggles at pointer samples. */
 export function borderEdgesOnStroke(
   grid: Grid, pad: number, cell: number, from: BoardPoint, to: BoardPoint, tolerance: number,
+  lockedDirection: StrokeAxis | null = null,
+  edgeMargin = 0,
 ): number[] {
   const out: number[] = [];
   const seen = new Set<number>();
-  const direction = Math.abs(to[1] - from[1]) >= Math.abs(to[0] - from[0])
-    ? 'vertical' : 'horizontal';
+  const direction: StrokeAxis = lockedDirection ?? (
+    Math.abs(to[1] - from[1]) >= Math.abs(to[0] - from[0]) ? 'vertical' : 'horizontal'
+  );
   for (const point of samples(from, to, Math.max(0.5, cell / 5))) {
-    const edge = nearestBorder(grid, pad, cell, point, tolerance, direction);
+    const edge = nearestBorder(grid, pad, cell, point, tolerance, direction, edgeMargin);
     if (edge >= 0 && !seen.has(edge)) {
       seen.add(edge);
       out.push(edge);
     }
   }
   return out;
+}
+
+/** Return the board-space x (for vertical) or y (for horizontal) coordinate of an interior edge. */
+export function borderEdgeCoord(grid: Grid, pad: number, cell: number, edge: number): { axis: StrokeAxis; coord: number } {
+  const a = grid.edgeA[edge];
+  const ax = a % grid.w;
+  const ay = (a - ax) / grid.w;
+  if (grid.edgeB[edge] === a + 1) {
+    return { axis: 'vertical', coord: pad + (ax + 1) * cell };
+  }
+  return { axis: 'horizontal', coord: pad + (ay + 1) * cell };
 }

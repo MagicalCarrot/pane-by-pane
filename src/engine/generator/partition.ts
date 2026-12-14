@@ -110,14 +110,30 @@ function growOnce(g: Grid, rng: Rng, opt: PartitionOptions): Labels | null {
   // Regions that came out too small: merge into a bordering region if that
   // keeps it within maxSize; otherwise fail.
   for (let id = 0; id < sizes.length; id++) {
-    if (sizes[id] >= opt.minSize) continue;
+    if (sizes[id] === 0 || sizes[id] >= opt.minSize) continue;
     const cells: number[] = [];
     for (let c = 0; c < g.cells; c++) if (labels[c] === id) cells.push(c);
     const candidates = new Set<number>();
     for (const c of cells) for (const n of g.adj[c]) if (labels[n] !== id) candidates.add(labels[n]);
     const ok = [...candidates].filter((o) => sizes[o] + sizes[id] <= opt.maxSize);
     if (ok.length === 0) return null;
-    const into = rng.pick(ok);
+    let pool = ok;
+    if (opt.sizeSeparation) {
+      // Prefer a merge target whose new size does not collide with any of its neighbours.
+      const clean = ok.filter((o) => {
+        const newSize = sizes[o] + sizes[id];
+        for (let c = 0; c < g.cells; c++) {
+          if (labels[c] !== o && labels[c] !== id) continue;
+          for (const n of g.adj[c]) {
+            const nl = labels[n];
+            if (nl >= 0 && nl !== o && nl !== id && sizes[nl] === newSize) return false;
+          }
+        }
+        return true;
+      });
+      if (clean.length > 0) pool = clean;
+    }
+    const into = rng.pick(pool);
     for (const c of cells) labels[c] = into;
     sizes[into] += sizes[id];
     sizes[id] = 0;
@@ -207,11 +223,13 @@ function acceptable(g: Grid, labels: Labels, opt: PartitionOptions): boolean {
   }
   if (opt.noCross && hasCross(g, labels)) return false;
   if (opt.sizeSeparation || opt.distinctNeighbours) {
-    const keys = regions.map((r) => regionKey(g.w, r));
-    for (const key of adjacentRegions(g, labels).keys()) {
-      const [a, b] = key.split('-').map(Number);
+    const keys = opt.distinctNeighbours ? regions.map((r) => regionKey(g.w, r)) : null;
+    for (let e = 0; e < g.edges; e++) {
+      const a = labels[g.edgeA[e]];
+      const b = labels[g.edgeB[e]];
+      if (a === b || a < 0 || b < 0) continue;
       if (opt.sizeSeparation && regions[a].length === regions[b].length) return false;
-      if (opt.distinctNeighbours && keys[a] === keys[b]) return false;
+      if (keys && keys[a] === keys[b]) return false;
     }
   }
   return true;
@@ -361,7 +379,7 @@ export function catalogBank(rng: Rng, opt: BankOptions): ShapeKey[] {
     out.push(pool[i].key);
     pool.splice(i, 1);
   }
-  if (out.length < count) for (const k of randomBank(count - out.length, lo, Math.min(hi, 6), rng)) if (!out.includes(k) && (opt.rectangles === undefined || isRectangleKey(k) === opt.rectangles)) out.push(k);
+  if (out.length < count && lo <= Math.min(hi, 6)) for (const k of randomBank(count - out.length, lo, Math.min(hi, 6), rng)) if (!out.includes(k) && (opt.rectangles === undefined || isRectangleKey(k) === opt.rectangles)) out.push(k);
   return out;
 }
 
@@ -391,68 +409,98 @@ export function tilePartition(g: Grid, bank: ShapeKey[], rng: Rng, opt: Partial<
   const labels = new Int32Array(g.cells).fill(-1);
   for (let c = 0; c < g.cells; c++) if (!g.active[c]) labels[c] = -2; // hole: never fillable
   // Placements anchored so that the shape's first (scan-order) cell is the anchor.
-  const options: number[][][] = [];
+  const options: { key: ShapeKey; offsets: [number, number][] }[] = [];
   for (const key of bank) {
     for (const orient of keyOrientations(key)) {
       const [ox, oy] = orient[0];
-      options.push(orient.map(([x, y]) => [x - ox, y - oy]));
+      options.push({ key, offsets: orient.map(([x, y]) => [x - ox, y - oy]) });
     }
   }
   let nodes = 0;
   let nextId = 0;
   const sizeOf: number[] = [];
   const keyOf: ShapeKey[] = [];
-  const rec = (): boolean => {
+  const usedKeys = opt.distinctShapes ? new Set<ShapeKey>() : null;
+  const maxTileLen = options.reduce((m, o) => Math.max(m, o.offsets.length), 0);
+  const scratchCells = new Int32Array(maxTileLen);
+  const hasBrickyCross = (c: number): boolean => {
+    const cx = c % g.w;
+    const cy = (c - cx) / g.w;
+    for (let dy = -1; dy <= 0; dy++) {
+      const y = cy + dy;
+      if (y < 0 || y + 1 >= g.h) continue;
+      for (let dx = -1; dx <= 0; dx++) {
+        const x = cx + dx;
+        if (x < 0 || x + 1 >= g.w) continue;
+        const a = labels[y * g.w + x];
+        if (a < 0) continue;
+        const b = labels[y * g.w + x + 1];
+        if (b < 0 || b === a) continue;
+        const d = labels[(y + 1) * g.w + x];
+        if (d < 0 || d === a || d === b) continue;
+        const e = labels[(y + 1) * g.w + x + 1];
+        if (e >= 0 && e !== a && e !== b && e !== d) return true;
+      }
+    }
+    return false;
+  };
+  const rec = (startCell: number): boolean => {
     if (++nodes > nodeLimit) return false;
     let first = -1;
-    for (let c = 0; c < g.cells; c++) if (labels[c] === -1) { first = c; break; }
+    for (let c = startCell; c < g.cells; c++) if (labels[c] === -1) { first = c; break; }
     if (first < 0) return true;
     const fx = first % g.w;
-    const fy = Math.floor(first / g.w);
+    const fy = (first - fx) / g.w;
     const order = rng.shuffle(options.slice());
-    for (const o of order) {
-      const cells: number[] = [];
+    for (let oi = 0; oi < order.length; oi++) {
+      const o = order[oi];
+      if (usedKeys && usedKeys.has(o.key)) continue;
+      const offs = o.offsets;
+      const len = offs.length;
       let ok = true;
-      for (const [dx, dy] of o) {
-        const x = fx + dx;
-        const y = fy + dy;
+      for (let i = 0; i < len; i++) {
+        const x = fx + offs[i][0];
+        const y = fy + offs[i][1];
         if (x < 0 || x >= g.w || y < 0 || y >= g.h) { ok = false; break; }
         const c = y * g.w + x;
         if (labels[c] !== -1) { ok = false; break; }
-        cells.push(c);
+        scratchCells[i] = c;
       }
       if (!ok) continue;
       // size separation / mingle: a placed neighbour of the same size / shape would doom this branch
       if (opt.sizeSeparation || opt.distinctNeighbours) {
-        const key = opt.distinctNeighbours ? regionKey(g.w, cells) : '';
-        void key;
-        for (const c of cells) {
-          for (const n of g.adj[c]) {
-            const l = labels[n];
+        const key = o.key;
+        for (let i = 0; i < len; i++) {
+          const nbs = g.adj[scratchCells[i]];
+          for (let ni = 0; ni < nbs.length; ni++) {
+            const l = labels[nbs[ni]];
             if (l < 0) continue;
-            if (opt.sizeSeparation && sizeOf[l] === cells.length) { ok = false; break; }
+            if (opt.sizeSeparation && sizeOf[l] === len) { ok = false; break; }
             if (opt.distinctNeighbours && keyOf[l] === key) { ok = false; break; }
           }
           if (!ok) break;
         }
         if (!ok) continue;
       }
-      if (opt.distinctShapes) {
-        const key = regionKey(g.w, cells);
-        if (keyOf.slice(0, nextId).includes(key)) continue;
-      }
       const id = nextId++;
-      sizeOf[id] = cells.length;
-      if (opt.distinctNeighbours || opt.distinctShapes) keyOf[id] = regionKey(g.w, cells);
-      for (const c of cells) labels[c] = id;
-      if (rec()) return true;
-      for (const c of cells) labels[c] = -1;
+      sizeOf[id] = len;
+      if (opt.distinctNeighbours) keyOf[id] = o.key;
+      if (usedKeys) usedKeys.add(o.key);
+      for (let i = 0; i < len; i++) labels[scratchCells[i]] = id;
+      if (opt.noCross) {
+        for (let i = 0; i < len; i++) {
+          if (hasBrickyCross(scratchCells[i])) { ok = false; break; }
+        }
+      }
+      if (ok && rec(first + 1)) return true;
+      for (let i = 0; i < len; i++) labels[(fy + offs[i][1]) * g.w + (fx + offs[i][0])] = -1;
+      if (usedKeys) usedKeys.delete(o.key);
       nextId--;
       if (nodes > nodeLimit) return false;
     }
     return false;
   };
-  if (!rec()) return null;
+  if (!rec(0)) return null;
   for (let c = 0; c < g.cells; c++) if (labels[c] === -2) labels[c] = -1;
   const out = relabel(labels);
   const full: PartitionOptions = { minSize: 1, maxSize: g.cells, ...opt };
@@ -469,46 +517,58 @@ export function tilePartition(g: Grid, bank: ShapeKey[], rng: Rng, opt: Partial<
 export function tileWithHoles(g: Grid, bank: ShapeKey[], rng: Rng, holeBudget: number, nodeLimit = 40000, opt: { distinctNeighbours?: boolean } = {}): { labels: Labels; holes: number[] } | null {
   const labels = new Int32Array(g.cells).fill(-1);
   for (let c = 0; c < g.cells; c++) if (!g.active[c]) labels[c] = -2;
-  const options: number[][][] = [];
+  const options: { key: ShapeKey; offsets: [number, number][] }[] = [];
   for (const key of bank) {
     for (const orient of keyOrientations(key)) {
       const [ox, oy] = orient[0];
-      options.push(orient.map(([x, y]) => [x - ox, y - oy]));
+      options.push({ key, offsets: orient.map(([x, y]) => [x - ox, y - oy]) });
     }
   }
   let nodes = 0;
   let nextId = 0;
   let holesUsed = 0;
   const keyOf: ShapeKey[] = [];
-  const rec = (): boolean => {
+  const maxTileLen = options.reduce((m, o) => Math.max(m, o.offsets.length), 0);
+  const scratchCells = new Int32Array(maxTileLen);
+  const rec = (startCell: number): boolean => {
     if (++nodes > nodeLimit) return false;
     let first = -1;
-    for (let c = 0; c < g.cells; c++) if (labels[c] === -1) { first = c; break; }
+    for (let c = startCell; c < g.cells; c++) if (labels[c] === -1) { first = c; break; }
     if (first < 0) return true;
     const fx = first % g.w;
-    const fy = Math.floor(first / g.w);
-    for (const o of rng.shuffle(options.slice())) {
-      const cells: number[] = [];
+    const fy = (first - fx) / g.w;
+    const order = rng.shuffle(options.slice());
+    for (let oi = 0; oi < order.length; oi++) {
+      const o = order[oi];
+      const offs = o.offsets;
+      const len = offs.length;
       let ok = true;
-      for (const [dx, dy] of o) {
-        const x = fx + dx;
-        const y = fy + dy;
+      for (let i = 0; i < len; i++) {
+        const x = fx + offs[i][0];
+        const y = fy + offs[i][1];
         if (x < 0 || x >= g.w || y < 0 || y >= g.h) { ok = false; break; }
         const c = y * g.w + x;
         if (labels[c] !== -1) { ok = false; break; }
-        cells.push(c);
+        scratchCells[i] = c;
       }
       if (!ok) continue;
       if (opt.distinctNeighbours) {
-        const key = regionKey(g.w, cells);
-        for (const c of cells) for (const n of g.adj[c]) if (labels[n] >= 0 && keyOf[labels[n]] === key) { ok = false; break; }
+        const key = o.key;
+        for (let i = 0; i < len; i++) {
+          const nbs = g.adj[scratchCells[i]];
+          for (let ni = 0; ni < nbs.length; ni++) {
+            const l = labels[nbs[ni]];
+            if (l >= 0 && keyOf[l] === key) { ok = false; break; }
+          }
+          if (!ok) break;
+        }
         if (!ok) continue;
         keyOf[nextId] = key;
       }
       const id = nextId++;
-      for (const c of cells) labels[c] = id;
-      if (rec()) return true;
-      for (const c of cells) labels[c] = -1;
+      for (let i = 0; i < len; i++) labels[scratchCells[i]] = id;
+      if (rec(first + 1)) return true;
+      for (let i = 0; i < len; i++) labels[(fy + offs[i][1]) * g.w + (fx + offs[i][0])] = -1;
       nextId--;
       if (nodes > nodeLimit) return false;
     }
@@ -516,13 +576,13 @@ export function tileWithHoles(g: Grid, bank: ShapeKey[], rng: Rng, holeBudget: n
     if (holesUsed < holeBudget) {
       holesUsed++;
       labels[first] = -2;
-      if (rec()) return true;
+      if (rec(first + 1)) return true;
       labels[first] = -1;
       holesUsed--;
     }
     return false;
   };
-  if (!rec()) return null;
+  if (!rec(0)) return null;
   const active = new Uint8Array(g.cells);
   const holes: number[] = [];
   for (let c = 0; c < g.cells; c++) {
@@ -549,7 +609,7 @@ function shapeSizeOf(key: ShapeKey): number {
 export function exactPartition(g: Grid, n: number, rng: Rng, opt: Partial<PartitionOptions> = {}): Labels | null {
   if (g.activeCount % n !== 0) return null;
   if (n <= 7) {
-    const shapes = rng.shuffle(allPolyominoes(n));
+    const shapes = rng.shuffle(allPolyominoes(n).slice());
     for (let t = 0; t < 4; t++) {
       const labels = tilePartition(g, shapes, rng, { ...opt, minSize: n, maxSize: n }, 60000);
       if (labels) return labels;
@@ -624,6 +684,7 @@ export function loopyPartition(g: Grid, rng: Rng, opt: { minSize: number; maxSiz
     for (let c = 0; c < g.cells; c++) if (g.active[c] && labels[c] < 0) labels[c] = 0;
     // the outer region must be connected (an island ring could cut it)
     const outer = activeCells(g).filter((c) => labels[c] === 0);
+    if (!outer.length) continue;
     const seen = new Set<number>([outer[0]]);
     const stack = [outer[0]];
     while (stack.length) {

@@ -12,12 +12,14 @@ export interface SolveOptions {
   limit?: number;
   /** give up after this many search nodes */
   nodeLimit?: number;
+  /** optional wall-clock deadline (Date.now() ms) */
+  deadlineMs?: number;
 }
 
 export interface SolveResult {
   solutions: Labels[];
   nodes: number;
-  /** true if nodeLimit was hit; the count is then a lower bound */
+  /** true if nodeLimit or deadlineMs was hit; the count is then a lower bound */
   aborted: boolean;
 }
 
@@ -25,31 +27,37 @@ export function solve(puzzle: Puzzle | Engine, opts: SolveOptions = {}): SolveRe
   const engine = 'rules' in puzzle ? puzzle : createEngine(puzzle);
   const limit = opts.limit ?? 2;
   const nodeLimit = opts.nodeLimit ?? 500_000;
+  const deadlineMs = opts.deadlineMs;
   const res: SolveResult = { solutions: [], nodes: 0, aborted: false };
   const start = initialState(engine);
   if (!start) return res;
 
-  const dfs = (state: State): boolean => {
+  // Iterative DFS avoids deep call-stack growth on large grids (up to 20x20).
+  const stack: State[] = [start];
+  while (stack.length > 0) {
+    const state = stack.pop()!;
     res.nodes++;
-    if (res.nodes > nodeLimit) {
+    if (res.nodes > nodeLimit || (deadlineMs !== undefined && (res.nodes & 63) === 0 && Date.now() >= deadlineMs)) {
       res.aborted = true;
-      return true;
+      break;
     }
     if (state.isComplete()) {
       const labels = state.labels();
-      if (verify(engine, labels)) res.solutions.push(labels);
-      return res.solutions.length >= limit;
+      if (verify(engine, labels)) {
+        res.solutions.push(labels);
+        if (res.solutions.length >= limit) break;
+      }
+      continue;
     }
     const e = chooseEdge(state);
-    for (const v of [JOIN, WALL] as const) {
+    // Push WALL first so JOIN is popped and explored first (same order as recursive DFS).
+    for (const v of [WALL, JOIN] as const) {
       const next = state.clone();
       if (!next.setEdge(e, v)) continue;
       if (!propagate(engine, next)) continue;
-      if (dfs(next)) return true;
+      stack.push(next);
     }
-    return false;
-  };
-  dfs(start);
+  }
   return res;
 }
 

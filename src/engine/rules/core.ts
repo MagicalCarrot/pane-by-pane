@@ -27,8 +27,78 @@ import type { Deduction, Rule } from './rule.ts';
 export class CoreRule implements Rule {
   readonly kind = 'core';
   private rules: Rule[];
+  private conflictRules: Rule[] | null = null;
+  private placementRules: Rule[] | null = null;
+  /** Temporary flag set by logical.ts during JOIN lookahead (pockets only reads WALL edges). */
+  skipPocketsOnce = false;
+  /** Optional subset of component IDs to inspect during fixpoint lookahead. */
+  dirtyCompIdsOnce: readonly number[] | null = null;
   constructor(rules: Rule[]) {
     this.rules = rules;
+  }
+
+  /**
+   * Build reverse witness map `deps[compId] -> list of comps whose reachability
+   * or viable-placement region depends on `compId`, once at fixpoint before lookahead.
+   */
+  buildLookaheadDeps(state: State): number[][] {
+    this.ensureRuleHooks();
+    const g = state.grid;
+    const scratch = scratchFor(g);
+    if (scratch.cStamp >= 0x3fffffff) {
+      scratch.conflictStamp.fill(0);
+      scratch.cStamp = 0;
+    }
+    const cStamp = ++scratch.cStamp;
+    const deps: number[][] = Array.from({ length: g.cells }, () => []);
+    const compOf = state.compOf;
+    const added = new Int32Array(g.cells);
+    let mark = 0;
+    for (const comp of state.comps.values()) {
+      mark++;
+      const cid = comp.id;
+      if (comp.cells.length < comp.lo) {
+        this.reachable(state, comp, comp.lo, scratch, cStamp);
+        const rComps = scratch.reachedComps;
+        for (let i = 0; i < scratch.reachedCompCount; i++) {
+          const wid = rComps[i];
+          if (added[wid] !== mark) {
+            added[wid] = mark;
+            deps[wid].push(cid);
+          }
+        }
+      }
+      if (comp.shapes && comp.plc) {
+        const plc = comp.plc;
+        for (let pi = 0; pi < plc.length; pi++) {
+          const cells = plc[pi].cells;
+          for (let ci = 0; ci < cells.length; ci++) {
+            const c = cells[ci];
+            const wid = compOf[c];
+            if (added[wid] !== mark) {
+              added[wid] = mark;
+              deps[wid].push(cid);
+            }
+            const nbs = g.adj[c];
+            for (let ni = 0; ni < nbs.length; ni++) {
+              const nid = compOf[nbs[ni]];
+              if (added[nid] !== mark) {
+                added[nid] = mark;
+                deps[nid].push(cid);
+              }
+            }
+          }
+        }
+      }
+    }
+    return deps;
+  }
+
+  private ensureRuleHooks(): void {
+    if (this.conflictRules === null) {
+      this.conflictRules = this.rules.filter((r) => r.mergeConflict !== undefined);
+      this.placementRules = this.rules.filter((r) => r.placementConflict !== undefined);
+    }
   }
 
   init(): boolean {
@@ -38,14 +108,6 @@ export class CoreRule implements Rule {
   check(): boolean {
     return true;
   }
-
-  /**
-   * Pair-conflict cache for the current propagation round. Conflicts are
-   * monotone (once two components can never merge, that stays true), so a
-   * stale "no conflict" inside one round can only cost a deduction, never
-   * produce a wrong one.
-   */
-  private conflictCache = new Map<number, boolean>();
 
   /** composable[s] = a pocket of s cells can be filled by whole regions; null when nothing bounds region areas */
   private composable: Uint8Array | null | undefined;
@@ -81,15 +143,18 @@ export class CoreRule implements Rule {
     this.singleSize = allowed.length === 1;
     const ok = new Uint8Array(cells + 1);
     ok[0] = 1;
+    let allOk = true;
     for (let s = 1; s <= cells; s++) {
-      for (const a of allowed) {
+      for (let i = 0; i < allowed.length; i++) {
+        const a = allowed[i];
         if (a <= s && ok[s - a]) {
           ok[s] = 1;
           break;
         }
       }
+      if (!ok[s]) allOk = false;
     }
-    this.composable = ok;
+    this.composable = allOk ? null : ok;
   }
 
   /**
@@ -103,112 +168,180 @@ export class CoreRule implements Rule {
     const ok = this.composable;
     if (!ok) return true;
     const g = state.grid;
-    const disc = new Int32Array(g.cells).fill(-1);
-    const low = new Int32Array(g.cells);
-    const sub = new Int32Array(g.cells);
+    const scratch = scratchFor(g);
+    const disc = scratch.pDisc;
+    const low = scratch.pLow;
+    const sub = scratch.pSub;
+    const stackU = scratch.pStackU;
+    const stackI = scratch.pStackI;
+    const stackPE = scratch.pStackPE;
+    const bridgeE = scratch.pBridgeE;
+    const bridgeChild = scratch.pBridgeChild;
+    disc.fill(-1);
     const tier = this.singleSize ? 1 : 2;
     let time = 0;
     for (let root = 0; root < g.cells; root++) {
       if (!g.active[root] || disc[root] >= 0) continue;
-      // iterative DFS: frames of [cell, edge index, parent edge]
-      const stack: [number, number, number][] = [[root, 0, -1]];
+      let sp = 0;
+      stackU[0] = root;
+      stackI[0] = 0;
+      stackPE[0] = -1;
+      sp = 1;
       disc[root] = low[root] = time++;
       sub[root] = 1;
-      const bridges: [number, number][] = []; // [edge, child]
-      while (stack.length) {
-        const frame = stack[stack.length - 1];
-        const u = frame[0];
+      let bc = 0;
+      while (sp > 0) {
+        const top = sp - 1;
+        const u = stackU[top];
         const es = g.adjEdge[u];
-        if (frame[1] < es.length) {
-          const e = es[frame[1]++];
-          if (e === frame[2] || state.edge[e] === WALL) continue;
+        const ei = stackI[top];
+        if (ei < es.length) {
+          stackI[top] = ei + 1;
+          const e = es[ei];
+          if (e === stackPE[top] || state.edge[e] === WALL) continue;
           const v = otherCell(g, e, u);
           if (disc[v] < 0) {
             disc[v] = low[v] = time++;
             sub[v] = 1;
-            stack.push([v, 0, e]);
+            stackU[sp] = v;
+            stackI[sp] = 0;
+            stackPE[sp] = e;
+            sp++;
           } else if (disc[v] < low[u]) low[u] = disc[v];
           continue;
         }
-        stack.pop();
-        if (!stack.length) break;
-        const p = stack[stack.length - 1][0];
+        sp--;
+        if (sp === 0) break;
+        const p = stackU[sp - 1];
         if (low[u] < low[p]) low[p] = low[u];
         sub[p] += sub[u];
-        if (low[u] > disc[p]) bridges.push([frame[2], u]);
+        if (low[u] > disc[p]) {
+          bridgeE[bc] = stackPE[top];
+          bridgeChild[bc] = u;
+          bc++;
+        }
       }
       const total = sub[root];
       if (!ok[total]) return false;
-      for (const [e, child] of bridges) {
+      for (let i = 0; i < bc; i++) {
+        const e = bridgeE[i];
         if (state.edge[e] !== UNKNOWN) continue;
-        const s1 = sub[child];
+        const s1 = sub[bridgeChild[i]];
         if (!ok[s1] || !ok[total - s1]) push(e, JOIN, 'pocket-count', tier);
       }
     }
     return true;
   }
 
-  private conflict(state: State, A: Comp, B: Comp): boolean {
-    const key = A.id < B.id ? A.id * state.grid.cells + B.id : B.id * state.grid.cells + A.id;
-    const hit = this.conflictCache.get(key);
-    if (hit !== undefined) return hit;
-    let c = state.mergeConflict(A, B);
-    if (!c) for (const r of this.rules) if (r.mergeConflict && r.mergeConflict(state, A, B)) { c = true; break; }
-    this.conflictCache.set(key, c);
+  private conflict(state: State, A: Comp, B: Comp, scratch: Scratch, cStamp: number, knownOpenEdge = false): boolean {
+    const cells = state.grid.cells;
+    const key = A.id < B.id ? A.id * cells + B.id : B.id * cells + A.id;
+    const cached = scratch.conflictStamp[key];
+    if ((cached >>> 1) === cStamp) return (cached & 1) === 1;
+    let c = state.mergeConflict(A, B, knownOpenEdge);
+    if (!c) {
+      const hooks = this.conflictRules!;
+      for (let i = 0; i < hooks.length; i++) {
+        if (hooks[i].mergeConflict!(state, A, B)) { c = true; break; }
+      }
+    }
+    scratch.conflictStamp[key] = (cStamp << 1) | (c ? 1 : 0);
     return c;
   }
 
   propagate(state: State, out: Deduction[]): boolean {
-    this.conflictCache.clear();
+    this.ensureRuleHooks();
+    const skipPockets = this.skipPocketsOnce;
+    this.skipPocketsOnce = false;
+    const dirtyIds = this.dirtyCompIdsOnce;
+    this.dirtyCompIdsOnce = null;
     const g = state.grid;
-    const seenEdge = new Uint8Array(g.edges);
+    const scratch = scratchFor(g);
+    if (scratch.cStamp >= 0x3fffffff) {
+      scratch.conflictStamp.fill(0);
+      scratch.cStamp = 0;
+    }
+    const cStamp = ++scratch.cStamp;
+    if (scratch.seenStamp >= 0x7fffffff) {
+      scratch.seenStampArr.fill(0);
+      scratch.seenStamp = 0;
+    }
+    const sStamp = ++scratch.seenStamp;
+    const seenStampArr = scratch.seenStampArr;
+    const seenIdx = scratch.seenIdx;
     const push = (edge: number, value: 1 | 2, technique: string, tier: number) => {
-      if (seenEdge[edge]) return;
-      seenEdge[edge] = 1;
+      if (seenStampArr[edge] === sStamp) {
+        const idx = seenIdx[edge];
+        if (out[idx].value !== value) {
+          out.push({ edge, value, technique, tier });
+        } else if (tier < out[idx].tier) {
+          out[idx] = { edge, value, technique, tier };
+        }
+        return;
+      }
+      seenStampArr[edge] = sStamp;
+      seenIdx[edge] = out.length;
       out.push({ edge, value, technique, tier });
     };
 
-    for (const comp of state.comps.values()) {
+    const open: number[] = [];
+    const compById = state.compById;
+    const checkComp = (comp: Comp): boolean => {
       const size = comp.cells.length;
-      const open = state.openEdges(comp);
+      open.length = 0;
+      for (let ci = 0; ci < size; ci++) {
+        const es = g.adjEdge[comp.cells[ci]];
+        for (let ei = 0; ei < es.length; ei++) {
+          const e = es[ei];
+          if (state.edge[e] === UNKNOWN) open.push(e);
+        }
+      }
       const closed = open.length === 0;
 
       if (closed) {
-        if (size < comp.lo) return false;
+        if (size < comp.lo || size > comp.hi) return false;
+        // Already verified closed and pinned in an earlier round: nothing more to deduce or recompute.
+        if (comp.closedChecked) return true;
         const k = state.shapeOf(comp);
         if (comp.notShapes.has(k)) return false;
         if (!state.restrictShapes(comp, [k])) return false;
         if (!state.narrow(comp, size, size)) return false;
-        continue;
+        state.setCompClosedChecked(comp);
+        return true;
       }
 
-      // Shape candidates imply area bounds.
-      if (comp.shapes) {
-        let lo = Infinity;
-        let hi = 0;
-        for (const k of comp.shapes) {
-          const n = shapeSize(k);
-          if (n < lo) lo = n;
-          if (n > hi) hi = n;
-        }
-        if (!state.narrow(comp, lo, hi)) return false;
-      }
-
+      // Area bounds implied by `comp.shapes` are now maintained eagerly in
+      // `State.restrictShapes()` / `State.excludeShape()` / `State.merge()`.
       if (size === comp.hi) {
-        for (const e of open) push(e, WALL, 'size-full', 1);
-        continue;
+        for (let i = 0; i < open.length; i++) push(open[i], WALL, 'size-full', 1);
+        return true;
       }
 
-      // Walls to components we can never join.
+      // Walls to components we can never join + 1-hop reachability short-circuit.
       let exits = 0;
       let lastExit = -1;
-      for (const e of open) {
-        const mine = otherEnd(state, e, comp);
-        const other = state.comps.get(state.compOf[otherCell(g, e, mine)])!;
-        if (this.conflict(state, comp, other)) push(e, WALL, 'merge-conflict', 2);
-        else {
+      let directReach = size;
+      if (scratch.oneHopStamp >= 0x7fffffff) {
+        scratch.oneHopSeen.fill(0);
+        scratch.oneHopStamp = 0;
+      }
+      const hopStamp = ++scratch.oneHopStamp;
+      const hopSeen = scratch.oneHopSeen;
+      hopSeen[comp.id] = hopStamp;
+      for (let i = 0; i < open.length; i++) {
+        const e = open[i];
+        const a = g.edgeA[e];
+        const oid = state.compOf[a] === comp.id ? state.compOf[g.edgeB[e]] : state.compOf[a];
+        const other = compById[oid]!;
+        if (this.conflict(state, comp, other, scratch, cStamp, true)) {
+          push(e, WALL, 'merge-conflict', 2);
+        } else {
           exits++;
           lastExit = e;
+          if (hopSeen[oid] !== hopStamp) {
+            hopSeen[oid] = hopStamp;
+            directReach += other.cells.length;
+          }
         }
       }
 
@@ -224,23 +357,68 @@ export class CoreRule implements Rule {
       }
 
       // Reachability: how many cells could this component possibly absorb?
-      // (only matters while it still has to grow; the search stops as soon
-      // as more than `lo` cells are reachable, since then nothing follows)
-      if (size < comp.lo) {
-        const reach = this.reachable(state, comp, comp.lo);
-        if (reach.count < comp.lo) return false;
-        if (reach.count === comp.lo) {
-          for (let e = 0; e < g.edges; e++) {
-            if (state.edge[e] === UNKNOWN && reach.mark[g.edgeA[e]] && reach.mark[g.edgeB[e]]) push(e, JOIN, 'reach-exact', 3);
+      // If non-conflicting immediate neighbours already exceed `comp.lo`, skip Dijkstra.
+      if (size < comp.lo && directReach <= comp.lo) {
+        const reachCount = this.reachable(state, comp, comp.lo, scratch, cStamp);
+        if (reachCount < comp.lo) return false;
+        if (reachCount === comp.lo) {
+          const rStamp = scratch.reachStamp;
+          const rSeen = scratch.reachSeen;
+          const rComps = scratch.reachedComps;
+          for (let ri = 0; ri < scratch.reachedCompCount; ri++) {
+            const rc = compById[rComps[ri]]!;
+            const cells = rc.cells;
+            for (let ci = 0; ci < cells.length; ci++) {
+              const c = cells[ci];
+              const es = g.adjEdge[c];
+              for (let ei = 0; ei < es.length; ei++) {
+                const e = es[ei];
+                if (state.edge[e] === UNKNOWN && rSeen[state.compOf[otherCell(g, e, c)]] === rStamp) {
+                  push(e, JOIN, 'reach-exact', 3);
+                }
+              }
+            }
           }
         }
       }
 
       if (comp.shapes) {
-        if (!this.placements(state, comp, push)) return false;
+        if (!this.placements(state, comp, push, scratch, cStamp)) return false;
+      }
+      return true;
+    };
+
+    if (dirtyIds) {
+      let fellBackAfter = -1;
+      for (let i = 0; i < dirtyIds.length; i++) {
+        const cid = dirtyIds[i];
+        const comp = compById[cid];
+        if (!comp) continue;
+        const vBefore = state.version;
+        if (!checkComp(comp)) return false;
+        if (state.version !== vBefore) {
+          // Comp narrowed its bounds/shapes; scan remaining ids in order to preserve exact fixpoint semantics.
+          fellBackAfter = cid;
+          break;
+        }
+      }
+      if (fellBackAfter >= 0) {
+        const ids = state.compIds;
+        for (let i = 0; i < ids.length; i++) {
+          const cid = ids[i];
+          if (cid <= fellBackAfter) continue;
+          const comp = compById[cid];
+          if (comp && !checkComp(comp)) return false;
+        }
+      }
+    } else {
+      const ids = state.compIds;
+      for (let i = 0; i < ids.length; i++) {
+        const comp = compById[ids[i]];
+        if (comp && !checkComp(comp)) return false;
       }
     }
-    return this.pockets(state, push);
+    return skipPockets ? true : this.pockets(state, push);
   }
 
   /**
@@ -248,50 +426,87 @@ export class CoreRule implements Rule {
    * compatible components, within the area budget. Absorbing a component
    * costs its whole size, so a cell that needs a long path is out of reach
    * of a small region (Dijkstra over components with cost = component size).
+   * Returns total reachable cell count (capped once > `enough`). When equal to
+   * `enough`, `scratch.reachSeen[compId] === scratch.reachStamp` marks reached comps.
    */
-  private reachable(state: State, comp: Comp, enough: number): { count: number; mark: Uint8Array } {
+  private reachable(state: State, comp: Comp, enough: number, scratch: Scratch, cStamp: number): number {
     const g = state.grid;
-    const mark = new Uint8Array(g.cells);
+    if (scratch.reachStamp >= 0x7fffffff) {
+      scratch.reachSeen.fill(0);
+      scratch.reachDone.fill(0);
+      scratch.reachStamp = 0;
+    }
+    const stamp = ++scratch.reachStamp;
+    const seenStamp = scratch.reachSeen;
+    const doneStamp = scratch.reachDone;
+    const costArr = scratch.reachCost;
+    const reachedComps = scratch.reachedComps;
     const budget = comp.hi - comp.cells.length;
-    const cost = new Map<number, number>([[comp.id, 0]]);
-    const done = new Set<number>();
-    const queue: Comp[] = [comp];
-    for (const c of comp.cells) mark[c] = 1;
+    const compById = state.compById;
+    seenStamp[comp.id] = stamp;
+    costArr[comp.id] = 0;
+    let rCount = 0;
+    reachedComps[rCount++] = comp.id;
+
+    // Bucket queue indexed by integer cost 0..budget (avoids O(Q^2) min scan).
+    const buckets = scratch.buckets;
+    let minBucket = 0;
+    let maxBucket = 0;
+    buckets[0].length = 0;
+    buckets[0].push(comp.id);
+    let queued = 1;
     let count = comp.cells.length;
-    while (queue.length) {
-      // pick the cheapest pending component
-      let bi = 0;
-      for (let i = 1; i < queue.length; i++) if (cost.get(queue[i].id)! < cost.get(queue[bi].id)!) bi = i;
-      const cur = queue.splice(bi, 1)[0];
-      if (done.has(cur.id)) continue;
-      done.add(cur.id);
-      const base = cost.get(cur.id)!;
-      for (const c of cur.cells) {
+
+    while (queued > 0) {
+      while (minBucket <= maxBucket && buckets[minBucket].length === 0) minBucket++;
+      if (minBucket > maxBucket) break;
+      const curId = buckets[minBucket].pop()!;
+      queued--;
+      if (doneStamp[curId] === stamp) continue;
+      doneStamp[curId] = stamp;
+      const cur = compById[curId]!;
+      const base = costArr[curId];
+      const curCells = cur.cells;
+      for (let ci = 0; ci < curCells.length; ci++) {
+        const c = curCells[ci];
         const es = g.adjEdge[c];
         for (let i = 0; i < es.length; i++) {
           const e = es[i];
           if (state.edge[e] === WALL) continue;
-          const oc = state.comps.get(state.compOf[otherCell(g, e, c)])!;
-          if (oc.id === cur.id || done.has(oc.id)) continue;
+          const oid = state.compOf[otherCell(g, e, c)];
+          if (oid === curId || doneStamp[oid] === stamp) continue;
+          const oc = compById[oid]!;
           const nc = base + oc.cells.length;
           if (nc > budget) continue;
-          const prev = cost.get(oc.id);
-          if (prev !== undefined && prev <= nc) continue;
-          if (prev === undefined) {
-            if (this.conflict(state, comp, oc)) {
-              done.add(oc.id);
+          const seen = seenStamp[oid] === stamp;
+          if (seen && costArr[oid] <= nc) continue;
+          if (!seen) {
+            if (this.conflict(state, comp, oc, scratch, cStamp)) {
+              doneStamp[oid] = stamp;
               continue;
             }
-            for (const cc of oc.cells) mark[cc] = 1;
+            reachedComps[rCount++] = oid;
             count += oc.cells.length;
-            if (count > enough) return { count, mark };
+            if (count > enough) {
+              // Clean used buckets before early exit.
+              for (let b = minBucket; b <= maxBucket; b++) buckets[b].length = 0;
+              scratch.reachedCompCount = rCount;
+              return count;
+            }
           }
-          cost.set(oc.id, nc);
-          queue.push(oc);
+          seenStamp[oid] = stamp;
+          costArr[oid] = nc;
+          if (nc > maxBucket) {
+            for (let b = maxBucket + 1; b <= nc; b++) buckets[b].length = 0;
+            maxBucket = nc;
+          }
+          buckets[nc].push(oid);
+          queued++;
         }
       }
     }
-    return { count, mark };
+    scratch.reachedCompCount = rCount;
+    return count;
   }
 
   /**
@@ -299,32 +514,57 @@ export class CoreRule implements Rule {
    * region of `comp`. Deduce joins/walls from the intersection/union.
    * The viable list is cached on the component and only filtered afterwards.
    */
-  private placements(state: State, comp: Comp, push: (e: number, v: 1 | 2, t: string, tier: number) => void): boolean {
+  private placements(
+    state: State,
+    comp: Comp,
+    push: (e: number, v: 1 | 2, t: string, tier: number) => void,
+    scratch: Scratch,
+    cStamp: number,
+  ): boolean {
     const g = state.grid;
-    const scratch = scratchFor(g);
-    const { inComp, inside, unionMark, interCount } = scratch;
-    inComp.fill(0);
-    unionMark.fill(0);
-    interCount.fill(0);
-    for (const c of comp.cells) inComp[c] = 1;
+    if (scratch.plcStamp >= 0x7fffffff) {
+      scratch.inCompStamp.fill(0);
+      scratch.unionStamp.fill(0);
+      scratch.plcStamp = 0;
+    }
+    const pStamp = ++scratch.plcStamp;
+    const inCompStamp = scratch.inCompStamp;
+    const unionStamp = scratch.unionStamp;
+    const interCount = scratch.interCount;
+    const inside = scratch.inside;
+    for (let i = 0; i < comp.cells.length; i++) inCompStamp[comp.cells[i]] = pStamp;
 
     const viableShapes = new Set<ShapeKey>();
     const viable: Placement[] = [];
-    const consider = (key: string, cells: readonly number[]) => {
+    const candBuf = scratch.candBuf;
+
+    const acceptPlacement = (key: ShapeKey, cells: readonly number[], existing?: Placement) => {
+      if (scratch.stamp >= 0x7fffffff) {
+        inside.fill(0);
+        scratch.stamp = 0;
+      }
       const stamp = ++scratch.stamp;
-      if (!this.placementOk(state, comp, cells, inComp, inside, stamp)) return;
-      viable.push({ key, cells });
+      if (!this.placementOk(state, comp, cells, key, inCompStamp, pStamp, inside, stamp, scratch, cStamp)) return;
+      viable.push(existing ?? { key, cells: cells.slice() });
       viableShapes.add(key);
-      for (const c of cells) {
-        unionMark[c] = 1;
-        interCount[c]++;
+      for (let i = 0; i < cells.length; i++) {
+        const c = cells[i];
+        if (unionStamp[c] !== pStamp) {
+          unionStamp[c] = pStamp;
+          interCount[c] = 1;
+        } else {
+          interCount[c]++;
+        }
       }
     };
 
     if (comp.plc) {
-      for (const p of comp.plc) {
+      const plc = comp.plc;
+      for (let i = 0; i < plc.length; i++) {
+        const p = plc[i];
+        if (p.cells.length < comp.lo || p.cells.length > comp.hi) continue;
         if (!comp.shapes!.has(p.key) || comp.notShapes.has(p.key)) continue;
-        consider(p.key, p.cells);
+        acceptPlacement(p.key, p.cells, p);
       }
     } else {
       const anchor = comp.cells[0];
@@ -334,47 +574,75 @@ export class CoreRule implements Rule {
         if (comp.notShapes.has(key)) continue;
         const n = shapeSize(key);
         if (n < comp.lo || n > comp.hi) continue;
-        for (const t of placementTable(g, key)) {
+        const table = placementTable(g, key);
+        for (let ti = 0; ti < table.length; ti++) {
+          const t = table[ti];
           if (ax + t.minDx < 0 || ax + t.maxDx >= g.w || ay + t.minDy < 0 || ay + t.maxDy >= g.h) continue;
-          consider(key, t.offsets.map((o) => o + anchor));
+          const offsets = t.offsets;
+          candBuf.length = offsets.length;
+          for (let oi = 0; oi < offsets.length; oi++) candBuf[oi] = offsets[oi] + anchor;
+          acceptPlacement(key, candBuf);
         }
       }
     }
     const count = viable.length;
     if (count === 0) return false;
-    comp.plc = viable;
-    if (!state.restrictShapes(comp, viableShapes)) return false;
+    if (!comp.plc || count !== comp.plc.length) {
+      comp = state.setCompPlc(comp, viable);
+    }
+    if (viableShapes.size !== comp.shapes!.size && !state.restrictShapes(comp, viableShapes)) return false;
 
-    for (const c of comp.cells) {
+    for (let ci = 0; ci < comp.cells.length; ci++) {
+      const c = comp.cells[ci];
       const es = g.adjEdge[c];
       for (let i = 0; i < es.length; i++) {
         const e = es[i];
         if (state.edge[e] !== UNKNOWN) continue;
         const o = otherCell(g, e, c);
-        if (interCount[o] === count) push(e, JOIN, 'shape-place', 3);
-        else if (!unionMark[o]) push(e, WALL, 'shape-place', 3);
+        if (unionStamp[o] !== pStamp) push(e, WALL, 'shape-place', 3);
+        else if (interCount[o] === count) push(e, JOIN, 'shape-place', 3);
       }
     }
-    // Cells in every placement but not yet in the component: edges between
-    // two such cells are joins too.
-    for (let e = 0; e < g.edges; e++) {
-      if (state.edge[e] !== UNKNOWN) continue;
-      if (interCount[g.edgeA[e]] === count && interCount[g.edgeB[e]] === count) push(e, JOIN, 'shape-place', 3);
+    // Cells in every placement must be inside viable[0].cells: check only their edges.
+    const firstCells = viable[0].cells;
+    for (let i = 0; i < firstCells.length; i++) {
+      const c = firstCells[i];
+      if (unionStamp[c] !== pStamp || interCount[c] !== count) continue;
+      const es = g.adjEdge[c];
+      for (let ei = 0; ei < es.length; ei++) {
+        const e = es[ei];
+        if (state.edge[e] !== UNKNOWN) continue;
+        const o = otherCell(g, e, c);
+        if (unionStamp[o] === pStamp && interCount[o] === count) push(e, JOIN, 'shape-place', 3);
+      }
     }
     return true;
   }
 
-  private placementOk(state: State, comp: Comp, cells: readonly number[], inComp: Uint8Array, inside: Int32Array, stamp: number): boolean {
+  private placementOk(
+    state: State,
+    comp: Comp,
+    cells: readonly number[],
+    key: ShapeKey,
+    inCompStamp: Int32Array,
+    pStamp: number,
+    inside: Int32Array,
+    stamp: number,
+    scratch: Scratch,
+    cStamp: number,
+  ): boolean {
     const g = state.grid;
+    const n = cells.length;
     let covered = 0;
-    for (const c of cells) {
+    for (let k = 0; k < n; k++) {
+      const c = cells[k];
       if (!g.active[c]) return false;
       inside[c] = stamp;
-      if (inComp[c]) covered++;
+      if (inCompStamp[c] === pStamp) covered++;
     }
     if (covered !== comp.cells.length) return false;
-    const n = cells.length;
-    for (const c of cells) {
+    for (let k = 0; k < n; k++) {
+      const c = cells[k];
       const es = g.adjEdge[c];
       for (let i = 0; i < es.length; i++) {
         const e = es[i];
@@ -382,38 +650,100 @@ export class CoreRule implements Rule {
         if (v === UNKNOWN) continue;
         const o = otherCell(g, e, c);
         if (inside[o] === stamp) {
-          if (v === WALL) return false;
+          if (o > c && v === WALL) return false;
         } else if (v === JOIN) return false;
       }
     }
-    let touched: number[] | null = null;
-    for (const c of cells) {
+    const compById = state.compById;
+    const touchedStamp = scratch.touchedCompStamp;
+    for (let k = 0; k < n; k++) {
+      const c = cells[k];
       const oc = state.compOf[c];
-      if (oc === comp.id) continue;
-      if (touched && touched.includes(oc)) continue;
-      (touched ??= []).push(oc);
-      const other = state.comps.get(oc)!;
+      if (oc === comp.id || touchedStamp[oc] === stamp) continue;
+      touchedStamp[oc] = stamp;
+      const other = compById[oc]!;
       if (n < other.lo || n > other.hi) return false;
-      if (this.conflict(state, comp, other)) return false;
+      if (this.conflict(state, comp, other, scratch, cStamp)) return false;
     }
-    for (const r of this.rules) if (r.placementConflict && r.placementConflict(state, comp, cells, inside, stamp)) return false;
+    const pHooks = this.placementRules!;
+    for (let i = 0; i < pHooks.length; i++) {
+      if (pHooks[i].placementConflict!(state, comp, cells, inside, stamp, key)) return false;
+    }
     return true;
   }
 }
 
-/** Per-grid scratch buffers for placement enumeration. */
+/** Per-grid scratch buffers for placement, reachability, conflict cache, and pockets. */
 interface Scratch {
-  inComp: Uint8Array;
+  inCompStamp: Int32Array;
+  unionStamp: Int32Array;
+  plcStamp: number;
   inside: Int32Array;
-  unionMark: Uint8Array;
   interCount: Int32Array;
+  touchedCompStamp: Int32Array;
+  candBuf: number[];
   stamp: number;
+  reachSeen: Int32Array;
+  reachDone: Int32Array;
+  reachCost: Int32Array;
+  reachedComps: Int32Array;
+  reachedCompCount: number;
+  buckets: number[][];
+  reachStamp: number;
+  oneHopSeen: Int32Array;
+  oneHopStamp: number;
+  conflictStamp: Int32Array;
+  cStamp: number;
+  seenStampArr: Int32Array;
+  seenIdx: Int32Array;
+  seenStamp: number;
+  pDisc: Int32Array;
+  pLow: Int32Array;
+  pSub: Int32Array;
+  pStackU: Int32Array;
+  pStackI: Int32Array;
+  pStackPE: Int32Array;
+  pBridgeE: Int32Array;
+  pBridgeChild: Int32Array;
 }
 const scratchCache = new WeakMap<Grid, Scratch>();
 function scratchFor(g: Grid): Scratch {
   let s = scratchCache.get(g);
   if (!s) {
-    s = { inComp: new Uint8Array(g.cells), inside: new Int32Array(g.cells), unionMark: new Uint8Array(g.cells), interCount: new Int32Array(g.cells), stamp: 0 };
+    const cells = g.cells;
+    const edges = g.edges;
+    s = {
+      inCompStamp: new Int32Array(cells),
+      unionStamp: new Int32Array(cells),
+      plcStamp: 0,
+      inside: new Int32Array(cells),
+      interCount: new Int32Array(cells),
+      touchedCompStamp: new Int32Array(cells),
+      candBuf: [],
+      stamp: 0,
+      reachSeen: new Int32Array(cells),
+      reachDone: new Int32Array(cells),
+      reachCost: new Int32Array(cells),
+      reachedComps: new Int32Array(cells),
+      reachedCompCount: 0,
+      buckets: Array.from({ length: cells + 1 }, () => []),
+      reachStamp: 0,
+      oneHopSeen: new Int32Array(cells),
+      oneHopStamp: 0,
+      conflictStamp: new Int32Array(cells * cells),
+      cStamp: 0,
+      seenStampArr: new Int32Array(edges),
+      seenIdx: new Int32Array(edges),
+      seenStamp: 0,
+      pDisc: new Int32Array(cells),
+      pLow: new Int32Array(cells),
+      pSub: new Int32Array(cells),
+      pStackU: new Int32Array(cells),
+      pStackI: new Int32Array(cells),
+      pStackPE: new Int32Array(cells),
+      pBridgeE: new Int32Array(cells),
+      pBridgeChild: new Int32Array(cells),
+    };
     scratchCache.set(g, s);
   }
   return s;

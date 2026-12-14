@@ -1,6 +1,6 @@
 import type { Grid } from '../grid.ts';
 import { edgeBetween } from '../grid.ts';
-import { allPolyominoes, canonical, isRectangleKey, parseKey, regionKey, shapeSize, type ShapeKey } from '../shape.ts';
+import { allPolyominoes, canonicalKey, isRectangleKey, regionKey, shapeSize, type ShapeKey } from '../shape.ts';
 import { WALL, type Comp, type State } from '../state.ts';
 import type { DeltaClue, GeminiClue, Labels, PolyominoClue, ShapeBankClue } from '../types.ts';
 import { JOIN, UNKNOWN } from '../state.ts';
@@ -14,7 +14,7 @@ export class ShapeBankRule implements Rule {
     // Several bank clues intersect.
     let bank: Set<ShapeKey> | null = null;
     for (const c of clues) {
-      const s = new Set<ShapeKey>(c.shapes.map((k) => canonical(parseKey(k))));
+      const s = new Set<ShapeKey>(c.shapes.map(canonicalKey));
       if (bank === null) {
         bank = s;
       } else {
@@ -48,7 +48,7 @@ export class PolyominoRule implements Rule {
   readonly kind = 'polyomino';
   private clues: PolyominoClue[];
   constructor(clues: PolyominoClue[]) {
-    this.clues = clues.map((c) => ({ ...c, shape: canonical(parseKey(c.shape)) }));
+    this.clues = clues.map((c) => ({ ...c, shape: canonicalKey(c.shape) }));
   }
 
   init(state: State): boolean {
@@ -74,6 +74,8 @@ export class PolyominoRule implements Rule {
 export class PairShapeRule implements Rule {
   readonly kind: 'gemini' | 'delta';
   private edges: number[];
+  /** Marked edges incident to each cell (for O(|cells|) placementConflict). */
+  private edgesAtCell: number[][];
 
   constructor(kind: 'gemini' | 'delta', clues: (GeminiClue | DeltaClue)[], grid: Grid) {
     this.kind = kind;
@@ -82,59 +84,83 @@ export class PairShapeRule implements Rule {
       if (e < 0) throw new Error(`${kind} clue on non-adjacent cells ${c.edge.a},${c.edge.b}`);
       return e;
     });
+    this.edgesAtCell = Array.from({ length: grid.cells }, () => []);
+    for (const e of this.edges) {
+      this.edgesAtCell[grid.edgeA[e]].push(e);
+      this.edgesAtCell[grid.edgeB[e]].push(e);
+    }
   }
 
-  init(state: State, out: Deduction[]): boolean {
+  init(_state: State, out: Deduction[]): boolean {
     for (const e of this.edges) out.push({ edge: e, value: WALL, technique: 'marker-wall', tier: 1 });
     return true;
   }
 
-  private sides(state: State, e: number): [Comp, Comp] {
-    const g = state.grid;
-    return [state.comp(g.edgeA[e]), state.comp(g.edgeB[e])];
-  }
-
   propagate(state: State): boolean {
-    for (const e of this.edges) {
-      const [A, B] = this.sides(state, e);
+    const g = state.grid;
+    const edgeA = g.edgeA;
+    const edgeB = g.edgeB;
+    const compOf = state.compOf;
+    const compById = state.compById;
+    const edges = this.edges;
+    const isGemini = this.kind === 'gemini';
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i];
+      let A = compById[compOf[edgeA[e]]]!;
+      let B = compById[compOf[edgeB[e]]]!;
       if (A === B) return false;
-      if (this.kind === 'gemini') {
-        const lo = Math.max(A.lo, B.lo);
-        const hi = Math.min(A.hi, B.hi);
+      if (isGemini) {
+        const lo = A.lo > B.lo ? A.lo : B.lo;
+        const hi = A.hi < B.hi ? A.hi : B.hi;
         if (!state.narrow(A, lo, hi) || !state.narrow(B, lo, hi)) return false;
-        for (const k of A.notShapes) if (!state.excludeShape(B, k)) return false;
-        for (const k of B.notShapes) if (!state.excludeShape(A, k)) return false;
+        A = compById[A.id]!;
+        B = compById[B.id]!;
+        if (A.notShapes.size > 0) for (const k of A.notShapes) if (!state.excludeShape(B, k)) return false;
+        if (B.notShapes.size > 0) for (const k of B.notShapes) if (!state.excludeShape(A, k)) return false;
+        A = compById[A.id]!;
+        B = compById[B.id]!;
         if (A.shapes && !state.restrictShapes(B, A.shapes)) return false;
         if (B.shapes && !state.restrictShapes(A, B.shapes)) return false;
       } else {
         if (A.shapes?.size === 1) for (const k of A.shapes) if (!state.excludeShape(B, k)) return false;
+        A = compById[A.id]!;
+        B = compById[B.id]!;
         if (B.shapes?.size === 1) for (const k of B.shapes) if (!state.excludeShape(A, k)) return false;
       }
     }
     return true;
   }
 
-  placementConflict(state: State, _base: Comp, cells: readonly number[], inside: Int32Array, stamp: number): boolean {
+  placementConflict(state: State, _base: Comp, cells: readonly number[], inside: Int32Array, stamp: number, knownKey?: ShapeKey): boolean {
     const g = state.grid;
     const n = cells.length;
-    for (const e of this.edges) {
-      const a = g.edgeA[e];
-      const b = g.edgeB[e];
-      const ia = inside[a] === stamp;
-      const ib = inside[b] === stamp;
-      if (ia && ib) return true;
-      if (!ia && !ib) continue;
-      const other = state.comp(ia ? b : a);
-      if (this.kind === 'gemini') {
-        if (n < other.lo || n > other.hi) return true;
-        if (other.shapes || other.notShapes.size) {
-          const k = regionKey(g.w, cells);
-          if (other.notShapes.has(k)) return true;
-          if (other.shapes && !other.shapes.has(k)) return true;
+    const isGemini = this.kind === 'gemini';
+    const edgeA = g.edgeA;
+    const edgeB = g.edgeB;
+    const compOf = state.compOf;
+    const compById = state.compById;
+    let key: ShapeKey | undefined = knownKey;
+    for (let ci = 0; ci < n; ci++) {
+      const c = cells[ci];
+      const list = this.edgesAtCell[c];
+      for (let ei = 0; ei < list.length; ei++) {
+        const e = list[ei];
+        const a = edgeA[e];
+        const b = edgeB[e];
+        const otherCellIdx = a === c ? b : a;
+        if (inside[otherCellIdx] === stamp) return true;
+        const other = compById[compOf[otherCellIdx]]!;
+        if (isGemini) {
+          if (n < other.lo || n > other.hi) return true;
+          if (other.shapes || other.notShapes.size > 0) {
+            key ??= regionKey(g.w, cells);
+            if (other.notShapes.has(key)) return true;
+            if (other.shapes && !other.shapes.has(key)) return true;
+          }
+        } else if (other.shapes?.size === 1) {
+          key ??= regionKey(g.w, cells);
+          if (other.shapes.has(key)) return true;
         }
-      } else if (other.shapes?.size === 1) {
-        const k = regionKey(g.w, cells);
-        if (other.shapes.has(k)) return true;
       }
     }
     return false;
@@ -171,30 +197,42 @@ export class MingleRule implements Rule {
   }
 
   propagate(state: State): boolean {
+    const g = state.grid;
+    const edge = state.edge;
+    const compOf = state.compOf;
+    const compById = state.compById;
     for (const comp of state.comps.values()) {
       const k = this.pinned(comp);
       if (k === null) continue;
-      for (const nb of state.wallNeighbours(comp)) if (!state.excludeShape(nb, k)) return false;
+      const cells = comp.cells;
+      for (let ci = 0; ci < cells.length; ci++) {
+        const c = cells[ci];
+        const es = g.adjEdge[c];
+        const nbs = g.adj[c];
+        for (let i = 0; i < es.length; i++) {
+          if (edge[es[i]] !== WALL) continue;
+          const oid = compOf[nbs[i]];
+          if (oid !== comp.id && !state.excludeShape(compById[oid]!, k)) return false;
+        }
+      }
     }
     return true;
   }
 
-  placementConflict(state: State, base: Comp, cells: readonly number[], inside: Int32Array, stamp: number): boolean {
+  placementConflict(state: State, base: Comp, cells: readonly number[], inside: Int32Array, stamp: number, knownKey?: ShapeKey): boolean {
     const g = state.grid;
-    let key: ShapeKey | null = null;
-    for (const c of cells) {
-      const es = g.adjEdge[c];
-      for (let i = 0; i < es.length; i++) {
-        const o = g.adj[c][i];
+    let key: ShapeKey | null = knownKey ?? null;
+    for (let ci = 0; ci < cells.length; ci++) {
+      const c = cells[ci];
+      const nbs = g.adj[c];
+      for (let i = 0; i < nbs.length; i++) {
+        const o = nbs[i];
         if (inside[o] === stamp) continue;
         const oc = state.comp(o);
         if (oc === base) continue;
         const k = this.pinned(oc);
         if (k === null) continue;
         key ??= regionKey(g.w, cells);
-        if (k === key && state.edge[es[i]] !== UNKNOWN) return true;
-        // an unknown edge to a same-shaped pinned component: joining is a different question, but the
-        // placement excludes the outside cell, so the edge would be a border and the shapes would clash
         if (k === key) return true;
       }
     }
@@ -240,8 +278,8 @@ export class MatchRule implements Rule {
     return true;
   }
 
-  placementConflict(state: State, base: Comp, cells: readonly number[]): boolean {
-    const key = regionKey(state.grid.w, cells);
+  placementConflict(state: State, base: Comp, cells: readonly number[], _inside?: Int32Array, _stamp?: number, knownKey?: ShapeKey): boolean {
+    const key = knownKey ?? regionKey(state.grid.w, cells);
     for (const comp of state.comps.values()) {
       if (comp === base) continue;
       if (cells.length < comp.lo || cells.length > comp.hi) return true;
@@ -273,8 +311,13 @@ export class MismatchRule implements Rule {
   }
 
   private inventory(m: number): number {
-    const all = allPolyominoes(m);
-    return this.rectangles ? all.filter(isRectangleKey).length : all.length;
+    if (this.rectangles) {
+      let count = 0;
+      for (let w = 1; w * w <= m; w++) if (m % w === 0) count++;
+      return count;
+    }
+    if (m > 8) return Infinity;
+    return allPolyominoes(m).length;
   }
 
   init(): boolean {
@@ -349,8 +392,10 @@ export class MismatchRule implements Rule {
       const own = pinnedPocket.get(pk) ?? [];
       // a component inside pinned to a smaller shape means the pocket will be cut
       if (own.some((k) => shapeSize(k) !== sizes[pk])) continue;
+      const takenShapes = new Set<ShapeKey>();
+      for (const [id, k] of pinned) if (pocketOf[state.comps.get(id)!.cells[0]] !== pk) takenShapes.add(k);
       const takenBySize = new Map<number, number>();
-      for (const [id, k] of pinned) if (pocketOf[state.comps.get(id)!.cells[0]] !== pk) takenBySize.set(shapeSize(k), (takenBySize.get(shapeSize(k)) ?? 0) + 1);
+      for (const k of takenShapes) takenBySize.set(shapeSize(k), (takenBySize.get(shapeSize(k)) ?? 0) + 1);
       let m = 0;
       while (takenBySize.get(m + 1) === this.inventory(m + 1)) m++;
       // a cut leaves one piece of at most floor(n/2) cells, all of whose shapes are taken
@@ -359,8 +404,8 @@ export class MismatchRule implements Rule {
     return true;
   }
 
-  placementConflict(state: State, base: Comp, cells: readonly number[], inside: Int32Array, stamp: number): boolean {
-    const key = regionKey(state.grid.w, cells);
+  placementConflict(state: State, base: Comp, cells: readonly number[], inside: Int32Array, stamp: number, knownKey?: ShapeKey): boolean {
+    const key = knownKey ?? regionKey(state.grid.w, cells);
     for (const comp of state.comps.values()) {
       if (comp === base || inside[comp.cells[0]] === stamp) continue;
       if (comp.shapes?.size === 1 && comp.shapes.has(key)) return true;

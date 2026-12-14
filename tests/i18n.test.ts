@@ -29,3 +29,8 @@ test('Chinese descriptions and hints interpolate variable values', () => {
   assert.match(zh.warnStarsMissed(2, 4, 5), /2.*4.*5/);
   assert.match(zh.checkResult(2, 1), /2.*1/);
 });
+
+test('language button label displays the current language', () => {
+  assert.equal(M.langSwitch, 'English');
+  assert.equal(zh.langSwitch, '中文');
+});

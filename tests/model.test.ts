@@ -166,3 +166,48 @@ test('completion handles holes and repairs inconsistent partial paint', () => {
   assert.ok(ps.isWall(edgeBetween(ps.grid, 4, 5)));
   assert.equal(ps.finishSolvedPartition(labels), false);
 });
+
+test('deserialize sanitizes holes, fixed walls, and malformed payloads', () => {
+  const ps = new PlayerState({ width: 3, height: 1, holes: [2], walls: [{ a: 0, b: 1 }], clues: [] });
+  assert.equal(ps.deserialize('null'), false);
+  assert.equal(ps.deserialize('{"paint":[1,2,3]}'), false);
+  const valid = JSON.stringify({ paint: [1, 2, 9], edge: [1], hue: [null, 0, 99] });
+  assert.equal(ps.deserialize(valid), true);
+  assert.equal(ps.paint[2], 0, 'hole cell paint is cleared');
+  assert.equal(ps.edge[0], 0, 'fixed wall is not stored as a player wall');
+  assert.equal(ps.hue[1], 0);
+  assert.equal(ps.hue[2], undefined, 'out-of-range hue is discarded');
+});
+
+test('auto-color avoids hues of adjacent regions across walls and around a walled pocket', () => {
+  // 3×1 strip separated into three 1-cell pockets by walls; starting a middle pocket avoids both neighbours
+  for (let trial = 0; trial < 30; trial++) {
+    const p = new PlayerState({
+      width: 3,
+      height: 1,
+      walls: [{ a: 0, b: 1 }, { a: 1, b: 2 }],
+      clues: [],
+    });
+    const left = p.newRegion(0, 0);
+    const right = p.newRegion(2, 1);
+    const mid = p.newRegion(1);
+    assert.notEqual(p.hue[mid], p.hue[left]);
+    assert.notEqual(p.hue[mid], p.hue[right]);
+  }
+
+  // Walled 2-cell pocket [1, 2] where cell 2 borders painted cell 3:
+  // clicking cell 1 first still avoids cell 3's hue because cell 3 borders the pocket.
+  for (let trial = 0; trial < 30; trial++) {
+    const p = new PlayerState({
+      width: 4,
+      height: 1,
+      walls: [{ a: 0, b: 1 }, { a: 2, b: 3 }],
+      clues: [],
+    });
+    const a = p.newRegion(0, 0);
+    const b = p.newRegion(3, 1);
+    const mid = p.newRegion(1);
+    assert.notEqual(p.hue[mid], p.hue[a]);
+    assert.notEqual(p.hue[mid], p.hue[b]);
+  }
+});

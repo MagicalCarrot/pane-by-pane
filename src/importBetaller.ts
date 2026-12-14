@@ -80,12 +80,22 @@ export function fromBetallerJSON(source: unknown, answer: unknown, name = 'puzzl
     else if (rule.type === 'range') {
       const p = need(rule.params, 'range params');
       const range: Extract<Clue, {type:'range'}> = { type: 'range' };
-      if (p.min !== undefined && p.min !== null) range.min = num(p.min, 'range min');
-      if (p.max !== undefined && p.max !== null) range.max = num(p.max, 'range max');
+      if (p.min !== undefined && p.min !== null) {
+        const min = num(p.min, 'range min');
+        if (min < 1) throw new Error('Invalid range min');
+        range.min = min;
+      }
+      if (p.max !== undefined && p.max !== null) {
+        const max = num(p.max, 'range max');
+        if (max < 1) throw new Error('Invalid range max');
+        range.max = max;
+      }
       if (range.min === undefined && range.max === undefined) throw new Error('Empty range');
+      if (range.min !== undefined && range.max !== undefined && range.min > range.max) throw new Error('Invalid range bounds');
       clues.push(range);
     } else if (rule.type === 'precise') {
       const a = num(need(rule.params, 'precise params').area, 'precise area');
+      if (a < 1) throw new Error('Invalid precise area');
       clues.push({ type: 'range', min: a, max: a });
     } else if (rule.type === 'shape_pool') {
       const raw = obj(rule.params) && Array.isArray(rule.params.shapes) ? rule.params.shapes : data.shape_pool;
@@ -101,11 +111,12 @@ export function fromBetallerJSON(source: unknown, answer: unknown, name = 'puzzl
   if (roseTypes.length > 6 || new Set(roseTypes).size !== roseTypes.length) throw new Error('Invalid rose symbol types');
   const roseSymbols: { cell: number; symbol: number }[] = [];
   for (const [id, c] of cellMap) {
-    if (c.blocked === true) continue;
     if (c.number !== undefined && c.number !== null) {
       if (!seenRules.has('area')) throw new Error('Number clue without area rule');
       mark(id);
-      clues.push({ type: 'areaNumber', cell: id, value: num(c.number, 'number') });
+      const value = num(c.number, 'number');
+      if (value < 1) throw new Error('Invalid number clue');
+      clues.push({ type: 'areaNumber', cell: id, value });
     }
     if (c.shape_pattern !== undefined && c.shape_pattern !== null) {
       if (!seenRules.has('puzzle_piece')) throw new Error('Shape clue without puzzle_piece rule');
@@ -137,11 +148,12 @@ export function fromBetallerJSON(source: unknown, answer: unknown, name = 'puzzl
       if (!seenRules.has('compass')) throw new Error('Compass clue without compass rule');
       mark(id);
       const values = need(c.compass, 'compass');
-      clues.push({
-        type: 'compass', cell: id, up: num(values.up, 'compass up'),
-        down: num(values.down, 'compass down'), left: num(values.left, 'compass left'),
-        right: num(values.right, 'compass right'),
-      });
+      const up = num(values.up, 'compass up');
+      const down = num(values.down, 'compass down');
+      const left = num(values.left, 'compass left');
+      const right = num(values.right, 'compass right');
+      if ([up, down, left, right].some((n) => n < -1 || n > w * h)) throw new Error('Compass value out of range');
+      clues.push({ type: 'compass', cell: id, up, down, left, right });
     }
   }
   if (roseRule) {
@@ -161,7 +173,7 @@ export function fromBetallerJSON(source: unknown, answer: unknown, name = 'puzzl
     const e = need(v, 'edge');
     const edge = edgeRef(e);
     const key = [edge.a, edge.b].sort((a, b) => a - b).join(':');
-    if (e.is_boundary === true && e.constraint === undefined && !wallKeys.has(key)) {
+    if (e.is_boundary === true && (e.constraint === undefined || e.constraint === null) && !wallKeys.has(key)) {
       walls.push(edge);
       wallKeys.add(key);
     }
@@ -170,7 +182,11 @@ export function fromBetallerJSON(source: unknown, answer: unknown, name = 'puzzl
       if (typeof mark.type !== 'string' || !seenRules.has(mark.type)) throw new Error('Edge clue missing corresponding rule');
       if (mark.type === 'homogeneous') clues.push({ type: 'gemini', edge });
       else if (mark.type === 'heterogeneous') clues.push({ type: 'delta', edge });
-      else if (mark.type === 'difference') clues.push({ type: 'difference', edge, value: num(mark.value, 'difference') });
+      else if (mark.type === 'difference') {
+        const value = num(mark.value, 'difference');
+        if (value < 0) throw new Error('Negative difference clue');
+        clues.push({ type: 'difference', edge, value });
+      }
       else if (mark.type === 'inequality') {
         if (mark.value !== undefined && mark.value !== null && mark.value !== 0 && mark.value !== 1) {
           throw new Error('Unknown inequality orientation');
@@ -186,7 +202,9 @@ export function fromBetallerJSON(source: unknown, answer: unknown, name = 'puzzl
       if (v.watchtower !== undefined && v.watchtower !== null) {
         if (!seenRules.has('watchtower')) throw new Error('Watchtower without rule');
         const x = num(v.col, 'vertex col'), y = num(v.row, 'vertex row');
-        clues.push({ type: 'watchtower', x, y, count: num(v.watchtower, 'watchtower') });
+        const count = num(v.watchtower, 'watchtower');
+        if (x < 0 || x > w || y < 0 || y > h || count < 1 || count > 4) throw new Error('Invalid watchtower clue');
+        clues.push({ type: 'watchtower', x, y, count });
       }
     }
   }
@@ -208,13 +226,24 @@ export function fromBetallerJSON(source: unknown, answer: unknown, name = 'puzzl
     }
   }
   if ([...cellMap.keys()].some((i) => active(i) && solution[i] < 0)) throw new Error('Answer has uncovered cells');
+  // Canonicalize region labels to dense 0..k-1 in scan order (keeping -1 for holes).
+  const remap = new Map<number, number>();
+  for (let c = 0; c < solution.length; c++) {
+    if (solution[c] < 0) continue;
+    let next = remap.get(solution[c]);
+    if (next === undefined) {
+      next = remap.size;
+      remap.set(solution[c], next);
+    }
+    solution[c] = next;
+  }
   const meta = obj(data._meta) ? data._meta : {};
   const id = String(meta.archive_id ?? name).slice(0, 80);
   const category = String(meta.archive_type ?? '').slice(0, 80);
-  const score = int(meta.archive_difficulty) ? meta.archive_difficulty : 0;
+  const score = int(meta.archive_difficulty) && meta.archive_difficulty >= 0 ? meta.archive_difficulty : 0;
   return {
     id: name,
-    title: `#${id}${category ? ' · ' + category : ''}`,
+    title: `#${id}${category ? ' · ' + category : ''}`.slice(0, 160),
     chapter: name.split('/').slice(0, -1).join(' / '),
     source: 'Betaller/SolverOfTheArtisanOfGlimmith · user-supplied',
     stars: score,

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { makeGrid, edgeBetween } from '../src/engine/grid.ts';
-import { nearestBorder, borderEdgesOnStroke, paintCellsOnStroke } from '../src/web/boardStroke.ts';
+import { borderEdgeCoord, borderEdgesOnStroke, nearestBorder, paintCellsOnStroke } from '../src/web/boardStroke.ts';
 import { PlayerState, WALL } from '../src/web/model.ts';
 
 const grid = makeGrid(6, 6, []);
@@ -22,11 +22,37 @@ test('continuous border drag catches every segment once', () => {
   assert.equal(new Set(edges).size, edges.length);
 });
 
+test('locked horizontal border drag ignores vertical jitter near grid intersections', () => {
+  const y = PAD + 2 * SIZE;
+  // Tiny vertical wobble right across the vertical line x = PAD + 2 * SIZE
+  const from: [number, number] = [PAD + 2 * SIZE - 1, y - 2];
+  const to: [number, number] = [PAD + 2 * SIZE + 1, y + 3];
+  const edges = borderEdgesOnStroke(grid, PAD, SIZE, from, to, 10, 'horizontal');
+  assert.ok(edges.length > 0);
+  for (const e of edges) {
+    assert.equal(borderEdgeCoord(grid, PAD, SIZE, e).axis, 'horizontal');
+  }
+});
+
 test('finger tolerance selects near borders but not cell centers', () => {
   const x = PAD + 2 * SIZE;
   assert.equal(nearestBorder(grid, PAD, SIZE, [x + 9, PAD + 1.5 * SIZE], 10), edgeBetween(grid, 7, 8));
   assert.equal(nearestBorder(grid, PAD, SIZE, [x + 13, PAD + 1.5 * SIZE], 10), -1);
   assert.equal(nearestBorder(grid, PAD, SIZE, center(2, 1), 10), -1);
+});
+
+test('edgeMargin ignores slight overshoot onto an unwanted adjacent block during border sweeps', () => {
+  const y = PAD + 2 * SIZE;
+  // Drag horizontally along row 2's top edge across columns 1 and 2, overshooting 15% into column 3.
+  const from: [number, number] = [PAD + 1.2 * SIZE, y];
+  const to: [number, number] = [PAD + 3.15 * SIZE, y];
+  const edges = borderEdgesOnStroke(grid, PAD, SIZE, from, to, 8, 'horizontal', 0.25);
+  assert.deepEqual(edges, [
+    edgeBetween(grid, 1 + 1 * 6, 1 + 2 * 6),
+    edgeBetween(grid, 2 + 1 * 6, 2 + 2 * 6),
+  ]);
+  // Hovering right at a 4-way corner intersection with edgeMargin returns -1 instead of guessing an edge
+  assert.equal(nearestBorder(grid, PAD, SIZE, [PAD + 2 * SIZE, PAD + 2 * SIZE], 8, undefined, 0.14), -1);
 });
 
 test('no edge is returned for holes or positions beyond the board', () => {

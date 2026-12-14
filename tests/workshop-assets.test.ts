@@ -15,6 +15,6 @@ test('workshop decorative assets are bundled vector images without remote depend
   }
 });
 test('workshop art cannot intercept board input and does not affect Modern/Dark themes', () => {
-  assert.match(css, /#stage::after[\s\S]*?pointer-events:\s*none/);
+  assert.doesNotMatch(css, /#stage::after/);
   assert.match(css, /:root:not\(\[data-theme='modern'\]\):not\(\[data-theme='dark'\]\) #board-wrap/);
 });

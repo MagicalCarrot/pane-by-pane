@@ -7,7 +7,7 @@
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="pane by pane" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-    <meta name="theme-color" content="#f7f2ea" />
+    <meta name="theme-color" content="#402b28" />
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="icon" href="./icons/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
@@ -34,10 +34,15 @@
         pane by pane
       </h1>
       <div id="stars" class="muted"></div>
+      <span id="difficulty-badge" class="difficulty-badge" hidden></span>
       <nav id="actions" aria-label="tools">
         <button type="button" id="levels-entry" class="icon levels-entry" aria-haspopup="dialog" aria-controls="levels-dialog" title="选择关卡">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="7" height="7" rx="1"/><rect x="14" y="4" width="7" height="7" rx="1"/><rect x="3" y="15" width="7" height="6" rx="1"/><rect x="14" y="15" width="7" height="6" rx="1"/></svg>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3.5" width="7" height="7" rx="1"/><rect x="14" y="3.5" width="7" height="7" rx="1"/><rect x="3" y="13.5" width="7" height="7" rx="1"/><rect x="14" y="13.5" width="7" height="7" rx="1"/></svg>
           <span id="levels-entry-label">关卡</span>
+        </button>
+        <button type="button" id="generator-entry" class="icon generator-entry" aria-haspopup="dialog" aria-controls="generator-dialog" data-i18n-title="generatorTitle" data-i18n-aria="generatorTitle">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="9" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="9" r="1.2" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="9" cy="15" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="15" r="1.2" fill="currentColor" stroke="none"/></svg>
+          <span id="generator-entry-label" data-i18n="generator">生成器</span>
         </button>
         <button type="button" id="undo" class="icon" data-i18n-title="undoTitle" data-i18n-aria="undo">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7 4 12l5 5" /><path d="M4 12h10a5 5 0 0 1 0 10h-3" /></svg>
@@ -48,7 +53,7 @@
           <span data-i18n="redo">다시 실행</span>
         </button>
         <button type="button" id="settings-entry" class="icon" aria-haspopup="dialog" aria-controls="settings-dialog" aria-label="Settings" title="Settings">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06-1.9 1.9-.06-.06A1.65 1.65 0 0 0 16 18.4a1.65 1.65 0 0 0-1 1.52V20h-2v-.08A1.65 1.65 0 0 0 12 18.4a1.65 1.65 0 0 0-1.82.33l-.06.06-1.9-1.9.06-.06A1.65 1.65 0 0 0 8.6 15a1.65 1.65 0 0 0-1.52-1H7v-2h.08A1.65 1.65 0 0 0 8.6 11a1.65 1.65 0 0 0-.33-1.82l-.06-.06 1.9-1.9.06.06A1.65 1.65 0 0 0 12 7.6 1.65 1.65 0 0 0 13 6.08V6h2v.08A1.65 1.65 0 0 0 16 7.6a1.65 1.65 0 0 0 1.82-.33l.06-.06 1.9 1.9-.06.06A1.65 1.65 0 0 0 19.4 11a1.65 1.65 0 0 0 1.52 1H21v2h-.08A1.65 1.65 0 0 0 19.4 15Z"/></svg>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
           <span id="settings-entry-label">Settings</span>
         </button>
       </nav>
@@ -73,9 +78,18 @@
         <dt data-i18n="ctl.4.0"></dt><dd data-i18n="ctl.4.1"></dd>
         <dt data-i18n="ctl.5.0"></dt><dd data-i18n="ctl.5.1"></dd>
         <dt data-i18n="ctl.6.0"></dt><dd data-i18n="ctl.6.1"></dd>
-        <dt data-i18n="ctl.7.0"></dt><dd data-i18n="ctl.7.1"></dd>
       </dl>
-      <p class="small muted" data-i18n="pinchHelp">双指缩放和平移棋盘，点击 ⤢ 恢复完整视图。</p>
+      <div class="dialog-section" data-i18n="hotkeysTitle">快捷键</div>
+      <dl id="hotkey-list">
+        <dt data-i18n="hotkeys.0.0"></dt><dd data-i18n="hotkeys.0.1"></dd>
+        <dt data-i18n="hotkeys.1.0"></dt><dd data-i18n="hotkeys.1.1"></dd>
+        <dt data-i18n="hotkeys.2.0"></dt><dd data-i18n="hotkeys.2.1"></dd>
+        <dt data-i18n="hotkeys.3.0"></dt><dd data-i18n="hotkeys.3.1"></dd>
+        <dt data-i18n="hotkeys.4.0"></dt><dd data-i18n="hotkeys.4.1"></dd>
+        <dt data-i18n="hotkeys.5.0"></dt><dd data-i18n="hotkeys.5.1"></dd>
+        <dt data-i18n="hotkeys.6.0"></dt><dd data-i18n="hotkeys.6.1"></dd>
+      </dl>
+      <p class="small muted" data-i18n="pinchHelp">双指缩放和平移棋盘，点击右下角重置按钮恢复完整视图。</p>
     </dialog>
     <dialog id="tips-dialog" aria-labelledby="tips-title">
       <div class="dialog-head">
@@ -97,11 +111,9 @@
     <dialog id="levels-dialog" aria-labelledby="levels-title">
       <div class="dialog-head">
         <strong id="levels-title">选择关卡</strong>
-        <button type="button" id="levels-close" class="small-icon" aria-label="Close">✕</button>
-      </div>
-      <div class="level-mode-switch" role="group" aria-label="Level collections">
-        <button type="button" id="levels-view-builtins" aria-pressed="true">Playable levels</button>
-        <button type="button" id="levels-view-community" aria-pressed="false">Workshop picks · 20</button>
+        <button type="button" id="levels-close" class="icon small-icon" data-i18n-aria="close" data-i18n-title="close" aria-label="Close" title="Close">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+        </button>
       </div>
       <div id="level-bundled-panel">
       <p id="levels-total" class="small muted" role="status"></p>
@@ -116,22 +128,6 @@
       <div id="level-grid" class="level-grid" hidden></div>
       <p class="small muted" id="levels-legend">✓ 已完成 · ○ 未完成</p>
       </div>
-      <section id="community-panel" class="community-panel" hidden aria-label="Community Workshop picks">
-        <p id="community-intro" class="small muted">Twenty curated Steam Workshop links. No puzzle files are bundled.</p>
-        <label class="community-search">
-          <span id="community-search-label">Search titles or creators</span>
-          <input type="search" id="community-filter" autocomplete="off" placeholder="Search 20 picks…" />
-        </label>
-        <p id="community-match-count" class="small muted" role="status"></p>
-        <div id="community-results"></div>
-        <div class="community-import">
-          <label class="community-import-button" for="community-file">
-            <span id="community-import-label">Import a compatible JSON pack</span>
-            <input type="file" id="community-file" accept=".json,application/json" />
-          </label>
-          <p id="community-import-note" class="small muted">Workshop subscriptions cannot be loaded automatically. Import only compatible, authorized JSON.</p>
-        </div>
-      </section>
     </dialog>
     <dialog id="warn-dialog">
       <div class="dialog-head"><strong id="warn-title" data-i18n="warnTitle">창을 만들 수 없습니다</strong></div>
@@ -144,7 +140,7 @@
     <dialog id="settings-dialog" aria-labelledby="settings-title">
       <div class="dialog-head settings-head">
         <strong id="settings-title">Settings</strong>
-        <button type="button" id="settings-close" class="icon small-icon" aria-label="Close" title="Close">
+        <button type="button" id="settings-close" class="icon small-icon" data-i18n-aria="close" data-i18n-title="close" aria-label="Close" title="Close">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
         </button>
       </div>
@@ -171,14 +167,10 @@
           <h2 id="settings-gameplay-heading" class="section-title">Game options</h2>
           <button type="button" id="tips-from-settings" class="tip-entry" aria-haspopup="dialog" aria-controls="tips-dialog">入门技巧 · 奇偶 / 出口 / 连通</button>
           <div class="settings-actions">
-            <button type="button" id="clear" class="icon" data-i18n-title="clear" data-i18n-aria="clear">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16" /><path d="M9 7V4h6v3" /><path d="M6 7l1 13h10l1-13" /><path d="M10 11v6M14 11v6" /></svg>
-          <span data-i18n="clear">전부 지우기</span>
-        </button>
             <button type="button" id="reveal" data-i18n="reveal">정답 보기</button>
             <button type="button" id="lang" class="icon" data-i18n-title="langSwitchTitle">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" /></svg>
-          <span data-i18n="langSwitch">EN</span>
+          <span data-i18n="langSwitch">한국어</span>
         </button>
           </div>
           <label><span id="settings-error-label" data-i18n="errorMode">오류 표시</span>
@@ -198,20 +190,45 @@
             <button type="button" id="preset-prev">← 上一关</button>
             <button type="button" id="preset-next" class="primary">下一关 →</button>
           </div>
-          <label class="preset-import">
+          <label class="preset-import" for="preset-file">
             <span id="preset-import-label">导入本地 JSON 关卡包</span>
-            <input type="file" id="preset-file" accept=".json,application/json" />
+            <span class="file-picker-btn" data-i18n="chooseFile">选择 JSON 文件</span>
+            <input type="file" id="preset-file" class="sr-only-file" accept=".json,application/json" />
           </label>
           <div id="preset-status" class="muted small" role="status"></div>
         </section>
-        <details id="generator-tools">
-          <summary id="generator-heading">高级工具：随机生成关卡</summary>
-          <form id="gen-form">
-          <div class="section-title" data-i18n="newWindow">새 창 만들기</div>
+        <footer id="credit" class="small muted">
+          <span data-i18n="madeBy">만든 사람</span>
+          <a href="https://github.com/kairess" target="_blank" rel="noopener">kairess</a>
+          · <a href="https://github.com/kairess/pane-by-pane" target="_blank" rel="noopener">GitHub</a>
+        </footer>
+
+      </div>
+    </dialog>
+    <dialog id="generator-dialog" aria-labelledby="generator-title">
+      <div class="dialog-head generator-head">
+        <strong id="generator-title" data-i18n="generatorTitle">谜题生成器</strong>
+        <button type="button" id="generator-close" class="icon small-icon" data-i18n-aria="close" data-i18n-title="close">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
+      <div class="generator-content">
+        <form id="gen-form">
+          <label><span data-i18n="difficulty">난이도</span>
+            <span class="row">
+              <input type="number" id="starLo" min="1" max="7" value="2" /> ~
+              <input type="number" id="starHi" min="1" max="7" value="3" />
+            </span>
+          </label>
+          <div class="true-random-box">
+            <button type="button" id="generate-random" class="primary" data-i18n="trueRandom">完全随机生成</button>
+            <p class="small muted" data-i18n="trueRandomHint">仅遵循当前选择的难度，棋盘尺寸与规则均随机组合。</p>
+          </div>
+          <div class="section-title generator-custom-title" data-i18n="newWindow">새 창 만들기</div>
           <label><span data-i18n="size">크기</span>
             <span class="row">
-              <input type="number" id="w" min="3" max="12" value="6" /> ×
-              <input type="number" id="h" min="3" max="12" value="6" />
+              <input type="number" id="w" min="3" max="20" value="6" /> ×
+              <input type="number" id="h" min="3" max="20" value="6" />
             </span>
           </label>
           <fieldset id="rules">
@@ -232,7 +249,7 @@
             <label><input type="checkbox" value="mingle" /> <span data-i18n="rule.mingle">어우러진 모양</span></label>
             <label><input type="checkbox" value="match" /> <span data-i18n="rule.match">일치</span></label>
             <label><input type="checkbox" value="mismatch" /> <span data-i18n="rule.mismatch">불일치</span></label>
-            <label><input type="checkbox" value="palisade" /> <span data-i18n="rule.palisade">울타리</span></label>
+            <label><input type="checkbox" value="fenceShape" /> <span data-i18n="rule.fenceShape">울타리</span></label>
             <label><input type="checkbox" value="watchtower" /> <span data-i18n="rule.watchtower">감시탑</span></label>
             <label><input type="checkbox" value="bricky" /> <span data-i18n="rule.bricky">벽돌 무늬</span></label>
             <label><input type="checkbox" value="loopy" /> <span data-i18n="rule.loopy">질긴 고리</span></label>
@@ -240,25 +257,12 @@
           <label id="rose-row" hidden><span data-i18n="roseCount">장미창 기호 수</span>
             <input type="number" id="rose" min="1" max="4" value="2" />
           </label>
-          <label><span data-i18n="difficulty">난이도</span>
-            <span class="row">
-              <input type="number" id="starLo" min="1" max="7" value="2" /> ~
-              <input type="number" id="starHi" min="1" max="7" value="3" />
-            </span>
-          </label>
           <label class="check"><input type="checkbox" id="mask" checked /> <span data-i18n="mask">비정형 창</span></label>
-          <label class="check"><input type="checkbox" id="walls" checked /> <span data-i18n="walls">고정 경계선</span></label>
+          <label class="check" data-i18n-title="wallsTitle"><input type="checkbox" id="walls" checked /> <span data-i18n="walls">고정 경계선</span></label>
           <label><span data-i18n="seed">seed</span> <input type="text" id="seed" data-i18n-placeholder="seedPlaceholder" placeholder="비우면 랜덤" /></label>
           <button type="submit" id="generate" data-i18n="generate">창 만들기</button>
           <div id="gen-status" class="muted"></div>
-          </form>
-        </details>
-        <footer id="credit" class="small muted">
-          <span data-i18n="madeBy">만든 사람</span>
-          <a href="https://github.com/kairess" target="_blank" rel="noopener">kairess</a>
-          · <a href="https://github.com/kairess/pane-by-pane" target="_blank" rel="noopener">GitHub</a>
-        </footer>
-
+        </form>
       </div>
     </dialog>
     <div id="app">
@@ -272,6 +276,10 @@
           </div>
         </div>
         <div id="board-viewport">
+          <div id="gen-banner" class="gen-banner" hidden role="status" aria-live="polite">
+            <span id="gen-banner-text"></span>
+            <button type="button" id="gen-cancel" class="gen-cancel" data-i18n="cancel">取消</button>
+          </div>
           <div id="stage">
             <canvas id="board"></canvas>
           </div>
@@ -279,7 +287,7 @@
             <span aria-hidden="true">↻</span><span id="board-rotation-angle" aria-hidden="true">0°</span>
           </button>
           <button type="button" id="board-reset" hidden data-i18n-title="resetView" data-i18n-aria="resetView">
-            <span aria-hidden="true">⤢</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" /></svg>
           </button>
         </div>
         <div id="info" hidden>
@@ -296,13 +304,14 @@
             <button type="button" id="hypothesis-commit" class="primary">采纳</button>
             <button type="button" id="hypothesis-discard">放弃</button>
           </div>
+          <div id="color-picker" class="color-picker" role="group" aria-label="Tile color picker"></div>
           <div class="toolbar" id="play-toolbar" role="group" aria-label="Puzzle tools">
             <button type="button" id="undo-mobile" class="mobile-tool" data-i18n-title="undoTitle" data-i18n-aria="undo"><span class="mobile-tool-symbol" aria-hidden="true">↶</span><span data-i18n="undo">되돌리기</span></button>
             <button type="button" id="redo-mobile" class="mobile-tool" data-i18n-title="redoTitle" data-i18n-aria="redo"><span class="mobile-tool-symbol" aria-hidden="true">↷</span><span data-i18n="redo">다시 실행</span></button>
-            <button type="button" id="eraser" data-i18n="eraser">지우개 (드래그)</button>
             <button type="button" id="check" data-i18n="check">규칙 확인</button>
             <button type="button" id="hint" data-i18n="hint">힌트</button>
             <button type="button" id="hypothesis">假设</button>
+            <button type="button" id="clear" data-i18n-title="clearTitle" data-i18n-aria="clear"><span data-i18n="clear">전부 지우기</span></button>
           </div>
         </div>
       </main>

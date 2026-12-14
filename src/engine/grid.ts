@@ -26,6 +26,7 @@ export interface Grid {
 }
 
 const cache = new Map<string, Grid>();
+const MAX_MASKED_CACHE = 256;
 
 export function makeGrid(w: number, h: number, holes: readonly number[] = []): Grid {
   if (w < 1 || h < 1) throw new Error(`invalid grid ${w}x${h}`);
@@ -35,12 +36,10 @@ export function makeGrid(w: number, h: number, holes: readonly number[] = []): G
     if (!Number.isInteger(c) || c < 0 || c >= cells) throw new Error(`hole ${c} outside ${w}x${h}`);
     active[c] = 0;
   }
-  const holeList = [...new Set(holes)].sort((a, b) => a - b);
-  const key = holeList.length ? '' : `${w}x${h}`;
-  if (key) {
-    const hit = cache.get(key);
-    if (hit) return hit;
-  }
+  const holeList = holes.length ? [...new Set(holes)].sort((a, b) => a - b) : [];
+  const key = holeList.length ? `${w}x${h}:${holeList.join(',')}` : `${w}x${h}`;
+  const hit = cache.get(key);
+  if (hit) return hit;
   let activeCount = 0;
   for (let c = 0; c < cells; c++) activeCount += active[c];
   const edgeA: number[] = [];
@@ -77,7 +76,15 @@ export function makeGrid(w: number, h: number, holes: readonly number[] = []): G
     adj,
     adjEdge,
   };
-  if (key) cache.set(key, g);
+  if (holeList.length && cache.size >= MAX_MASKED_CACHE) {
+    for (const k of cache.keys()) {
+      if (k.includes(':')) {
+        cache.delete(k);
+        if (cache.size < MAX_MASKED_CACHE) break;
+      }
+    }
+  }
+  cache.set(key, g);
   return g;
 }
 
@@ -102,7 +109,7 @@ export function otherCell(g: Grid, e: number, c: number): number {
 
 /** True if the edge separates horizontally adjacent cells (a vertical line). */
 export function isHorizontalEdge(g: Grid, e: number): boolean {
-  return g.edgeB[e] === g.edgeA[e] + 1;
+  return g.w > 1 && g.edgeB[e] === g.edgeA[e] + 1;
 }
 
 /** Active cells in scan order. */

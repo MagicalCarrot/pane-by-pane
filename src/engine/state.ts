@@ -1,12 +1,17 @@
 import type { Grid } from './grid.ts';
 import { otherCell } from './grid.ts';
-import { regionKey, type ShapeKey } from './shape.ts';
+import { regionKey, shapeSize, type ShapeKey } from './shape.ts';
 import type { Labels } from './types.ts';
 
 export const UNKNOWN = 0;
 export const JOIN = 1;
 export const WALL = 2;
 export type EdgeValue = typeof UNKNOWN | typeof JOIN | typeof WALL;
+
+/** Shared empty set sentinel for copy-on-write `Comp.notShapes` (avoids thousands of empty Set allocations during clone). */
+const EMPTY_SHAPES: Set<ShapeKey> = new Set();
+
+let nextStateOwnerId = 1;
 
 /**
  * A component: a set of cells known to be in the same region (connected by
@@ -35,6 +40,12 @@ export interface Comp {
    * previous list. Treated as immutable: refining creates a new array.
    */
   plc?: readonly Placement[];
+  /** True once CoreRule has verified this closed component's actual shape against its facts. */
+  closedChecked?: boolean;
+  /** Cached canonical shape key of `cells` (invalidated on merge). */
+  shapeKey?: ShapeKey;
+  /** Owner `State` id for copy-on-write cloning. */
+  owner: number;
 }
 
 export interface Placement {
@@ -42,59 +53,123 @@ export interface Placement {
   readonly cells: readonly number[];
 }
 
+/**
+ * Lightweight Map-compatible read view over `State.compIds` + `State.compById`,
+ * avoiding Map allocations and hashing on every `State.clone()`.
+ */
+export interface CompMapView {
+  readonly size: number;
+  get(id: number): Comp | undefined;
+  values(): IterableIterator<Comp>;
+  [Symbol.iterator](): IterableIterator<[number, Comp]>;
+}
+
 export class State {
   readonly grid: Grid;
+  readonly ownerId: number;
   edge: Uint8Array;
   compOf: Int32Array;
-  comps: Map<number, Comp>;
+  /** Strictly ascending active component IDs (matches original Map insertion order). */
+  compIds: number[];
+  /** Flat O(1) lookup mirror indexed by component id. */
+  compById: (Comp | undefined)[];
+  readonly comps: CompMapView;
   unknownCount: number;
   /** bumped whenever a component fact (bounds/shapes) is narrowed */
   version = 0;
 
   constructor(grid: Grid, init = true) {
     this.grid = grid;
-    this.edge = new Uint8Array(grid.edges);
-    this.compOf = new Int32Array(grid.cells);
-    this.comps = new Map();
+    this.ownerId = nextStateOwnerId++;
     this.unknownCount = grid.edges;
+    const self = this;
+    this.comps = {
+      get size() {
+        return self.compIds.length;
+      },
+      get(id: number): Comp | undefined {
+        return self.compById[id];
+      },
+      *values(): IterableIterator<Comp> {
+        const ids = self.compIds;
+        const byId = self.compById;
+        for (let i = 0; i < ids.length; i++) {
+          const c = byId[ids[i]];
+          if (c !== undefined) yield c;
+        }
+      },
+      *[Symbol.iterator](): IterableIterator<[number, Comp]> {
+        const ids = self.compIds;
+        const byId = self.compById;
+        for (let i = 0; i < ids.length; i++) {
+          const id = ids[i];
+          const c = byId[id];
+          if (c !== undefined) yield [id, c];
+        }
+      },
+    };
     if (init) {
+      this.edge = new Uint8Array(grid.edges);
+      this.compOf = new Int32Array(grid.cells);
+      this.compById = new Array<Comp | undefined>(grid.cells);
+      this.compIds = [];
       for (let c = 0; c < grid.cells; c++) {
         this.compOf[c] = c;
         if (!grid.active[c]) continue;
-        this.comps.set(c, {
+        const comp: Comp = {
           id: c,
           cells: [c],
           lo: 1,
           hi: grid.cells,
           shapes: null,
-          notShapes: new Set(),
-        });
+          notShapes: EMPTY_SHAPES,
+          owner: this.ownerId,
+        };
+        this.compIds.push(c);
+        this.compById[c] = comp;
       }
+    } else {
+      // Filled immediately by clone(); avoids discarding freshly allocated arrays.
+      this.edge = undefined as unknown as Uint8Array;
+      this.compOf = undefined as unknown as Int32Array;
+      this.compById = undefined as unknown as (Comp | undefined)[];
+      this.compIds = undefined as unknown as number[];
     }
+  }
+
+  /** Ensure this State has its own mutable copy of component `c` (copy-on-write). */
+  own(c: Comp): Comp {
+    const cur = this.compById[c.id]!;
+    if (cur.owner === this.ownerId) return cur;
+    const copy: Comp = {
+      id: cur.id,
+      cells: cur.cells,
+      lo: cur.lo,
+      hi: cur.hi,
+      shapes: cur.shapes,
+      notShapes: cur.notShapes,
+      plc: cur.plc,
+      closedChecked: cur.closedChecked,
+      shapeKey: cur.shapeKey,
+      owner: this.ownerId,
+    };
+    this.compById[cur.id] = copy;
+    return copy;
   }
 
   clone(): State {
     const s = new State(this.grid, false);
     s.edge = this.edge.slice();
     s.compOf = this.compOf.slice();
+    s.compIds = this.compIds.slice();
+    s.compById = this.compById.slice();
     s.unknownCount = this.unknownCount;
     s.version = this.version;
-    for (const [id, c] of this.comps) {
-      s.comps.set(id, {
-        id,
-        cells: c.cells.slice(),
-        lo: c.lo,
-        hi: c.hi,
-        shapes: c.shapes ? new Set(c.shapes) : null,
-        notShapes: new Set(c.notShapes),
-        plc: c.plc,
-      });
-    }
     return s;
   }
 
   comp(cell: number): Comp {
-    return this.comps.get(this.compOf[cell])!;
+    return this.compById[this.compOf[cell]]!;
   }
 
   isComplete(): boolean {
@@ -141,44 +216,106 @@ export class State {
   }
 
   shapeOf(c: Comp): ShapeKey {
-    return regionKey(this.grid.w, c.cells);
+    const cur = this.compById[c.id]!;
+    if (cur.shapeKey !== undefined) return cur.shapeKey;
+    const k = regionKey(this.grid.w, cur.cells);
+    // Caching shapeKey is pure memoization (depends solely on immutable cur.cells),
+    // so writing it even on a shared Comp is completely safe across clones.
+    cur.shapeKey = k;
+    return k;
+  }
+
+  /** Set `plc` cache on a component safely under copy-on-write. */
+  setCompPlc(c: Comp, plc: readonly Placement[]): Comp {
+    const cur = this.own(c);
+    cur.plc = plc;
+    return cur;
+  }
+
+  /** Mark closed component verified safely under copy-on-write. */
+  setCompClosedChecked(c: Comp): Comp {
+    const cur = this.own(c);
+    cur.closedChecked = true;
+    return cur;
   }
 
   // -- monotone fact narrowing ---------------------------------------------
 
   /** Narrow area bounds. Returns false on contradiction. */
   narrow(c: Comp, lo: number, hi: number): boolean {
-    if (lo > c.lo) {
-      c.lo = lo;
-      this.version++;
+    let cur = this.compById[c.id]!;
+    const needLo = lo > cur.lo;
+    const needHi = hi < cur.hi;
+    if (needLo || needHi) {
+      cur = this.own(cur);
+      if (needLo) {
+        cur.lo = lo;
+        this.version++;
+      }
+      if (needHi) {
+        cur.hi = hi;
+        this.version++;
+      }
     }
-    if (hi < c.hi) {
-      c.hi = hi;
-      this.version++;
-    }
-    return c.lo <= c.hi && c.cells.length <= c.hi;
+    return cur.lo <= cur.hi && cur.cells.length <= cur.hi;
   }
 
-  restrictShapes(c: Comp, allowed: Iterable<ShapeKey>): boolean {
-    const next = new Set<ShapeKey>();
-    for (const k of allowed) {
-      if (c.notShapes.has(k)) continue;
-      if (c.shapes === null || c.shapes.has(k)) next.add(k);
+  private narrowFromShapes(cur: Comp): boolean {
+    const shapes = cur.shapes;
+    if (!shapes || shapes.size === 0) return false;
+    let lo = Infinity;
+    let hi = 0;
+    for (const k of shapes) {
+      const n = shapeSize(k);
+      if (n < lo) lo = n;
+      if (n > hi) hi = n;
     }
-    if (c.shapes !== null && next.size === c.shapes.size) return c.shapes.size > 0;
-    c.shapes = next;
+    return this.narrow(cur, lo, hi);
+  }
+
+  restrictShapes(c: Comp, allowed: ReadonlySet<ShapeKey> | readonly ShapeKey[]): boolean {
+    let cur = this.compById[c.id]!;
+    const next = new Set<ShapeKey>();
+    if (Array.isArray(allowed)) {
+      for (let i = 0; i < allowed.length; i++) {
+        const k = allowed[i];
+        if (cur.notShapes.has(k)) continue;
+        if (cur.shapes === null || cur.shapes.has(k)) next.add(k);
+      }
+    } else {
+      allowed.forEach((k) => {
+        if (cur.notShapes.has(k)) return;
+        if (cur.shapes === null || cur.shapes.has(k)) next.add(k);
+      });
+    }
+    if (cur.shapes !== null && next.size === cur.shapes.size) return cur.shapes.size > 0;
+    cur = this.own(cur);
+    cur.shapes = next;
     this.version++;
-    return next.size > 0;
+    if (next.size === 0) return false;
+    return this.narrowFromShapes(cur);
   }
 
   excludeShape(c: Comp, k: ShapeKey): boolean {
-    if (!c.notShapes.has(k)) {
-      c.notShapes.add(k);
+    let cur = this.compById[c.id]!;
+    if (!cur.notShapes.has(k)) {
+      cur = this.own(cur);
+      const nextNot = new Set(cur.notShapes);
+      nextNot.add(k);
+      cur.notShapes = nextNot;
       this.version++;
     }
-    if (c.shapes) {
-      if (c.shapes.delete(k)) this.version++;
-      return c.shapes.size > 0;
+    if (cur.shapes) {
+      if (cur.shapes.has(k)) {
+        cur = this.own(cur);
+        const nextShapes = new Set(cur.shapes);
+        nextShapes.delete(k);
+        cur.shapes = nextShapes;
+        this.version++;
+        if (cur.shapes.size === 0) return false;
+        return this.narrowFromShapes(cur);
+      }
+      return cur.shapes.size > 0;
     }
     return true;
   }
@@ -207,22 +344,29 @@ export class State {
     this.edge[e] = JOIN;
     this.unknownCount--;
     if (ca === cb) return true;
-    return this.merge(this.comps.get(ca)!, this.comps.get(cb)!);
+    return this.merge(this.compById[ca]!, this.compById[cb]!);
   }
 
   /** Would merging A and B immediately violate a generic fact? (rules add their own) */
-  mergeConflict(A: Comp, B: Comp): boolean {
-    if (this.wallBetween(A, B)) return true;
-    const lo = Math.max(A.lo, B.lo);
-    const hi = Math.min(A.hi, B.hi);
+  mergeConflict(A: Comp, B: Comp, knownOpenEdge = false): boolean {
+    // Check O(1) area bounds before scanning edges for wallBetween.
+    const lo = A.lo > B.lo ? A.lo : B.lo;
+    const hi = A.hi < B.hi ? A.hi : B.hi;
     if (lo > hi) return true;
     if (A.cells.length + B.cells.length > hi) return true;
-    const shapes = A.shapes ?? B.shapes;
-    if (shapes) {
+    // Two 1-cell components joined by a known UNKNOWN edge share at most 1 edge on a grid,
+    // so they cannot also have a WALL edge between them.
+    if (!(knownOpenEdge && A.cells.length === 1 && B.cells.length === 1) && this.wallBetween(A, B)) return true;
+    const sA = A.shapes;
+    const sB = B.shapes;
+    if (sA || sB) {
+      // Common ShapeBank fast path: both share the same allowed shape set with no exclusions.
+      if (sA && sA === sB && A.notShapes.size === 0 && B.notShapes.size === 0) return sA.size === 0;
+      const small = sA && sB ? (sA.size <= sB.size ? sA : sB) : (sA ?? sB)!;
+      const large = sA && sB ? (sA.size <= sB.size ? sB : sA) : null;
       let any = false;
-      for (const k of shapes) {
-        if (A.shapes && !A.shapes.has(k)) continue;
-        if (B.shapes && !B.shapes.has(k)) continue;
+      for (const k of small) {
+        if (large && !large.has(k)) continue;
         if (A.notShapes.has(k) || B.notShapes.has(k)) continue;
         any = true;
         break;
@@ -249,18 +393,54 @@ export class State {
     if (A.cells.length < B.cells.length) [A, B] = [B, A];
     const g = this.grid;
     if (this.wallBetween(A, B)) return false;
+    A = this.own(A);
     // Merge facts.
     if (!this.narrow(A, B.lo, B.hi)) return false;
-    for (const k of B.notShapes) A.notShapes.add(k);
+    if (B.notShapes.size > 0) {
+      let needCopy = false;
+      for (const k of B.notShapes) {
+        if (!A.notShapes.has(k)) { needCopy = true; break; }
+      }
+      if (needCopy) {
+        const nextNot = new Set(A.notShapes);
+        for (const k of B.notShapes) nextNot.add(k);
+        A.notShapes = nextNot;
+      }
+    }
     if (B.shapes) {
       if (!this.restrictShapes(A, B.shapes)) return false;
-    } else if (A.shapes) {
-      for (const k of A.notShapes) A.shapes.delete(k);
-      if (A.shapes.size === 0) return false;
+    } else if (A.shapes && A.notShapes.size > 0) {
+      let needFilter = false;
+      for (const k of A.notShapes) {
+        if (A.shapes.has(k)) { needFilter = true; break; }
+      }
+      if (needFilter) {
+        const nextShapes = new Set(A.shapes);
+        for (const k of A.notShapes) nextShapes.delete(k);
+        A.shapes = nextShapes;
+        if (A.shapes.size === 0) return false;
+        if (!this.narrowFromShapes(A)) return false;
+      }
     }
-    for (const cell of B.cells) this.compOf[cell] = A.id;
-    A.cells.push(...B.cells);
-    this.comps.delete(B.id);
+    for (let i = 0; i < B.cells.length; i++) this.compOf[B.cells[i]] = A.id;
+    A.cells = A.cells.concat(B.cells);
+    A.closedChecked = undefined;
+    A.shapeKey = undefined;
+    // Remove B.id from sorted compIds via binary search.
+    const ids = this.compIds;
+    let loIdx = 0;
+    let hiIdx = ids.length - 1;
+    while (loIdx <= hiIdx) {
+      const mid = (loIdx + hiIdx) >> 1;
+      const mv = ids[mid];
+      if (mv === B.id) {
+        ids.splice(mid, 1);
+        break;
+      }
+      if (mv < B.id) loIdx = mid + 1;
+      else hiIdx = mid - 1;
+    }
+    this.compById[B.id] = undefined;
     if (A.cells.length > A.hi) return false;
     // Every UNKNOWN edge now inside the component is a JOIN.
     for (const cell of B.cells) {
