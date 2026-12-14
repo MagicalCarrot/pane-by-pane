@@ -173,7 +173,7 @@ export function fromBetallerJSON(source: unknown, answer: unknown, name = 'puzzl
     const e = need(v, 'edge');
     const edge = edgeRef(e);
     const key = [edge.a, edge.b].sort((a, b) => a - b).join(':');
-    if (e.is_boundary === true && (e.constraint === undefined || e.constraint === null) && !wallKeys.has(key)) {
+    if (e.is_boundary === true && !wallKeys.has(key)) {
       walls.push(edge);
       wallKeys.add(key);
     }

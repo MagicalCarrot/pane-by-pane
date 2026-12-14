@@ -3,13 +3,17 @@ import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { generate, pairwiseRuleConflict, ruleConflict } from '../src/engine/generator/generate.ts';
+import { createEngine, verify } from '../src/engine/engine.ts';
+import { solveLogically } from '../src/engine/logical.ts';
 import { Rng } from '../src/engine/random.ts';
+import { isRectangleKey, regionKey } from '../src/engine/shape.ts';
+import { regionsFromLabels } from '../src/engine/state.ts';
 import { parsePresetPack } from '../src/presets.ts';
 import { organizeLevels, compareChapters, type LevelEntry } from '../src/web/levelCatalog.ts';
 import { formatDifficultyBadge } from '../src/web/difficultyStars.ts';
 import { M, lang, setLang } from '../src/web/i18n.ts';
 import { zh } from '../src/web/zh.ts';
-import { buildTrueRandomOptions } from '../src/web/randomGenerator.ts';
+import { buildTrueRandomOptions, RANDOM_GENERATOR_RULES } from '../src/web/randomGenerator.ts';
 import { FENCE_DIAMOND_SIDES, ROSE_GLYPHS, WATCHTOWER_DOTS } from '../src/web/board.ts';
 import { boardPalette } from '../src/web/boardPalette.ts';
 import { findViolations } from '../src/web/analysis.ts';
@@ -247,4 +251,103 @@ test('pairwiseRuleConflict disables contradicting rules, Workshop panel removed,
   } finally {
     setLang(orig);
   }
+});
+
+test('marker clues always carry fixed borders, compass generates cleanly, and match+nonBoxy is allowed', () => {
+  // 1. Edge markers (difference, inequality, gemini, delta) always get a fixed border in puzzle.walls even with walls: false
+  const edgeKey = (a: number, b: number) => (a < b ? `${a}:${b}` : `${b}:${a}`);
+  for (const rules of [['areaNumber', 'difference'], ['areaNumber', 'inequality'], ['areaNumber', 'gemini', 'delta']] as const) {
+    const gen = generate({ width: 6, height: 6, rules: [...rules], walls: false, seed: 77, stars: [1, 7], attempts: 40 });
+    assert.ok(gen, `failed to generate ${rules.join('+')}`);
+    const wallSet = new Set((gen.puzzle.walls ?? []).map((w) => edgeKey(w.a, w.b)));
+    const markers = gen.puzzle.clues.filter((c) => c.type === 'difference' || c.type === 'inequality' || c.type === 'gemini' || c.type === 'delta');
+    assert.ok(markers.length > 0, `expected markers in ${rules.join('+')}`);
+    for (const m of markers) {
+      assert.ok(wallSet.has(edgeKey(m.edge.a, m.edge.b)), `missing fixed border on ${m.type} edge`);
+    }
+  }
+
+  // 2. Compass is exposed in UI + True Random and generates logically solvable puzzles (standalone & with solitude)
+  const html = readFileSync(resolve(root, 'index.html'), 'utf8');
+  assert.ok(html.includes('value="compass"'), 'Generator UI must include compass checkbox');
+  assert.ok(RANDOM_GENERATOR_RULES.includes('compass'), 'True Random must include compass');
+
+  const compSolo = generate({ width: 5, height: 5, rules: ['compass'], seed: 55, stars: [1, 7], attempts: 40 });
+  assert.ok(compSolo, 'compass standalone puzzle should generate');
+  assert.ok(compSolo.puzzle.clues.some((c) => c.type === 'compass'));
+  assert.equal(verify(createEngine(compSolo.puzzle), compSolo.solution), true);
+  assert.equal(solveLogically(createEngine(compSolo.puzzle)).solved, true);
+
+  const compSolitude = generate({ width: 5, height: 5, rules: ['compass', 'solitude'], seed: 56, stars: [1, 7], attempts: 40 });
+  assert.ok(compSolitude, 'compass + solitude puzzle should generate');
+  assert.ok(compSolitude.puzzle.clues.some((c) => c.type === 'compass'));
+  assert.ok(compSolitude.puzzle.clues.some((c) => c.type === 'solitude'));
+  assert.equal(verify(createEngine(compSolitude.puzzle), compSolitude.solution), true);
+
+  // 3. Match + Non-Boxy is no longer a conflict and generates identical non-rectangular regions
+  assert.equal(ruleConflict(['match']), 'match-needs-size');
+  assert.equal(ruleConflict(['match', 'nonBoxy']), null);
+  assert.equal(pairwiseRuleConflict(['match'], 'nonBoxy'), null);
+  assert.equal(pairwiseRuleConflict(['nonBoxy'], 'match'), null);
+  const matchNonBoxy = generate({ width: 6, height: 6, rules: ['match', 'nonBoxy'], mask: 'symmetric', seed: 88, stars: [1, 7], attempts: 60 });
+  assert.ok(matchNonBoxy, 'match + nonBoxy puzzle should generate');
+  const regions = regionsFromLabels(matchNonBoxy.solution);
+  const shapes = regions.map((r) => regionKey(matchNonBoxy.puzzle.width, r));
+  assert.ok(shapes.every((k) => k === shapes[0]), 'all regions must match in shape');
+  assert.equal(isRectangleKey(shapes[0]), false, 'matched shape must be non-rectangular');
+
+  // 4. Official / un-walled puzzles with marker clues get fixed borders automatically in PlayerState
+  const rawMarkerPuzzle = {
+    width: 3,
+    height: 1,
+    clues: [
+      { type: 'difference' as const, edge: { a: 0, b: 1 }, value: 1 },
+      { type: 'inequality' as const, edge: { a: 1, b: 2 }, larger: 'a' as const },
+    ],
+  };
+  const psMarkers = new PlayerState(rawMarkerPuzzle);
+  assert.equal(psMarkers.fixed[0], 1, 'difference edge must be a fixed border');
+  assert.equal(psMarkers.fixed[1], 1, 'inequality edge must be a fixed border');
+
+  // 5. Rose Window limit raised to 5 in UI and generates cleanly with 5 symbols
+  assert.ok(html.includes('id="rose" min="1" max="5"'), 'Rose symbol input max must be 5');
+  const rose5 = generate({ width: 6, height: 6, rules: ['rose', 'areaNumber'], roseSymbols: 5, seed: 55, stars: [1, 7], attempts: 40 });
+  assert.ok(rose5, '5-symbol rose + areaNumber puzzle should generate on 6x6');
+  const roseClue = rose5.puzzle.clues.find((c) => c.type === 'rose');
+  assert.ok(roseClue && roseClue.type === 'rose' && roseClue.symbolCount === 5);
+
+  // 6. Match + Shape Bank always includes > 1 shape in the bank (decoys) while all regions match
+  const matchBank = generate({ width: 6, height: 6, rules: ['match', 'shapeBank'], mask: 'symmetric', walls: true, seed: 91, stars: [1, 7], attempts: 60 });
+  assert.ok(matchBank, 'match + shapeBank puzzle should generate');
+  const bankClue = matchBank.puzzle.clues.find((c) => c.type === 'shapeBank');
+  assert.ok(bankClue && bankClue.type === 'shapeBank' && bankClue.shapes.length > 1, `expected >1 shape in bank, got ${bankClue && bankClue.type === 'shapeBank' ? bankClue.shapes.length : 0}`);
+  const mbShapes = regionsFromLabels(matchBank.solution).map((r) => regionKey(matchBank.puzzle.width, r));
+  assert.ok(mbShapes.every((k) => k === mbShapes[0]), 'all match+shapeBank regions must share one shape');
+  assert.ok(bankClue.shapes.includes(mbShapes[0]), 'matched shape must appear in the shape bank');
+
+  // 7. Timer, pause cover overlay, and JSON export UI strings are wired cleanly
+  assert.ok(html.includes('id="timer-box"') && html.includes('id="timer-toggle"'), 'Top-left timer and Stop button must be present');
+  assert.ok(html.includes('id="pause-overlay"') && html.includes('id="pause-resume"'), 'Pause cover overlay and Resume button must be present');
+  const prevLang = lang;
+  try {
+    setLang('en');
+    assert.equal(M.timerStopped, 'Timer stopped');
+    assert.equal(M.clickToResume, 'Click to resume');
+    assert.match(M.share, /JSON/i);
+  } finally {
+    setLang(prevLang);
+  }
+  const exportedPack = {
+    version: 1 as const,
+    name: 'Export Test',
+    levels: [{
+      id: 'custom-export-1',
+      title: '6x6',
+      puzzle: matchBank.puzzle,
+      solution: Array.from(matchBank.solution),
+      stars: matchBank.analysis.stars,
+      difficulty: matchBank.analysis.difficulty,
+    }],
+  };
+  assert.equal(parsePresetPack(exportedPack).levels.length, 1);
 });

@@ -142,7 +142,7 @@ const GEN_NODE_LIMIT = 30_000;
  * Rule combinations that cannot make a puzzle. Callers (the web form, the CLI)
  * show the reason; `generate` throws on them.
  */
-export type RuleConflict = 'gemini-sizeSeparation' | 'rose-solitude' | 'boxy-nonBoxy' | 'solitude-needs-symbols' | 'boxy-needs-size' | 'gemini-mingle' | 'match-mismatch' | 'match-shapes' | 'mismatch-gemini' | 'loopy-needs-size';
+export type RuleConflict = 'gemini-sizeSeparation' | 'rose-solitude' | 'boxy-nonBoxy' | 'solitude-needs-symbols' | 'boxy-needs-size' | 'gemini-mingle' | 'match-mismatch' | 'match-shapes' | 'match-needs-size' | 'mismatch-gemini' | 'loopy-needs-size';
 
 export type PairwiseRuleConflict = 'gemini-sizeSeparation' | 'rose-solitude' | 'boxy-nonBoxy' | 'gemini-mingle' | 'match-mismatch' | 'match-shapes' | 'mismatch-gemini';
 
@@ -158,7 +158,7 @@ export function pairwiseRuleConflict(selected: readonly RuleKind[], candidate: R
   if (has('rose') && has('solitude')) return 'rose-solitude';
   if (has('gemini') && has('mingle')) return 'gemini-mingle';
   if (has('match') && has('mismatch')) return 'match-mismatch';
-  if (has('match') && (has('mingle') || has('delta') || has('sizeSeparation') || has('inequality') || has('nonBoxy'))) return 'match-shapes';
+  if (has('match') && (has('mingle') || has('delta') || has('sizeSeparation') || has('inequality'))) return 'match-shapes';
   if (has('mismatch') && has('gemini')) return 'mismatch-gemini';
   if (has('boxy') && has('nonBoxy')) return 'boxy-nonBoxy';
   return null;
@@ -174,16 +174,20 @@ export function ruleConflict(rules: readonly RuleKind[]): RuleConflict | null {
   if (has('gemini') && has('mingle')) return 'gemini-mingle';
   if (has('match') && has('mismatch')) return 'match-mismatch';
   // Match makes every region the same shape and size: nothing may ask for different ones.
-  if (has('match') && (has('mingle') || has('delta') || has('sizeSeparation') || has('inequality') || has('nonBoxy'))) return 'match-shapes';
+  // (Non-Boxy is compatible: every region can share the same non-rectangular shape.)
+  if (has('match') && (has('mingle') || has('delta') || has('sizeSeparation') || has('inequality'))) return 'match-shapes';
+  // Match alone (even with fixed walls) is always satisfied by splitting every cell into 1x1 squares,
+  // so it needs a companion rule that prevents trivial 1x1 regions.
+  if (has('match') && !['areaNumber', 'range', 'shapeBank', 'polyomino', 'rose', 'solitude', 'nonBoxy', 'palisade', 'fenceShape', 'compass', 'watchtower'].some((k) => has(k as RuleKind))) return 'match-needs-size';
   if (has('mismatch') && has('gemini')) return 'mismatch-gemini';
   // Loopy islands are pinned only by what bounds their area or shape.
-  if (has('loopy') && !['areaNumber', 'range', 'shapeBank', 'polyomino', 'rose', 'solitude', 'palisade', 'fenceShape', 'match', 'boxy'].some((k) => has(k as RuleKind))) return 'loopy-needs-size';
+  if (has('loopy') && !['areaNumber', 'range', 'shapeBank', 'polyomino', 'rose', 'solitude', 'palisade', 'fenceShape', 'compass', 'match', 'boxy'].some((k) => has(k as RuleKind))) return 'loopy-needs-size';
   if (has('boxy') && has('nonBoxy')) return 'boxy-nonBoxy';
   // The symbols Solitude counts come from other rules (as in the original, it never stands alone).
-  if (has('solitude') && !has('areaNumber') && !has('polyomino') && !has('palisade') && !has('fenceShape')) return 'solitude-needs-symbols';
+  if (has('solitude') && !has('areaNumber') && !has('polyomino') && !has('palisade') && !has('fenceShape') && !has('compass')) return 'solitude-needs-symbols';
   // A rectangle can always be cut into two rectangles, so Boxy needs a rule
   // that bounds regions from below (markers alone never do).
-  if (has('boxy') && !['areaNumber', 'range', 'shapeBank', 'polyomino', 'rose', 'solitude', 'mismatch', 'palisade', 'fenceShape', 'watchtower'].some((k) => has(k as RuleKind))) return 'boxy-needs-size';
+  if (has('boxy') && !['areaNumber', 'range', 'shapeBank', 'polyomino', 'rose', 'solitude', 'mismatch', 'palisade', 'fenceShape', 'compass', 'watchtower'].some((k) => has(k as RuleKind))) return 'boxy-needs-size';
   return null;
 }
 
@@ -218,8 +222,8 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
   // outline the regions by themselves: it goes through wall mode, as its
   // windows in the original lean on Palisade tiles and leads.
   const solitude = opt.rules.includes('solitude');
-  // Mismatch pins regions by using up the small shapes (see mismatchPartition), which needs the walls to carry the rest.
-  const outlining = !solitude && !mismatch && opt.rules.some((r) => r === 'areaNumber' || r === 'shapeBank' || r === 'polyomino' || r === 'palisade' || r === 'fenceShape' || r === 'match');
+  // Mismatch and Match alone have no local cell clues, so without an outlining rule they use wall mode.
+  const outlining = !solitude && !mismatch && opt.rules.some((r) => r === 'areaNumber' || r === 'shapeBank' || r === 'polyomino' || r === 'palisade' || r === 'fenceShape' || r === 'compass');
   const roseOnly = roseK >= 2 && !outlining;
   // Range, twin/unlike markers, size separation and rose cannot outline
   // regions by themselves. Like the original's lead lines, the board's fixed
@@ -246,7 +250,7 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
   // about half of the partitions with regions of 1-3 cells, a tenth with 1-4,
   // and never with 1-5.
   // (Boxy / Non-Boxy shape the regions themselves and keep the normal sizes.)
-  const markerOnly = wallMode && !opt.rules.includes('range') && roseK === 0 && !boxy && !nonBoxy && !solitude && !mismatch && !loopy && !bricky;
+  const markerOnly = wallMode && !opt.rules.includes('range') && roseK === 0 && !boxy && !nonBoxy && !solitude && !mismatch && !match && !loopy && !bricky;
   // Twin markers asked for high stars: small regions settle every what-if in
   // a couple of cells and top out around 5★. Building the partition around
   // bordering pairs of congruent 3-4-cell shapes (twins the solver has to
@@ -307,7 +311,9 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
       const sizeLo = Math.max(roseK, Math.min(explicitSize ? lo : roseK, sizeHi - 1));
       return [sizeLo, sizeHi];
     }
-    return [Math.max(lo, roseK), Math.max(hi, roseK)];
+    const rLo = Math.max(lo, roseK);
+    const rHi = Math.max(hi, explicitSize ? roseK : rLo + 2);
+    return [rLo, rHi];
   };
   let g = rect;
   let walls: EdgeRef[] = [];
@@ -491,17 +497,34 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
       if (useBank && !loopy) {
         const rectangles = boxy ? true : nonBoxy ? false : undefined;
         const sizes = { minSize: Math.max(opt.bankShapeSizes?.[0] ?? 1, roseK, nonBoxy ? 3 : 1), maxSize: opt.bankShapeSizes?.[1], rectangles };
-        // Mingle needs at least two shapes to alternate between
-        bank = catalogBank(rng, { count: opt.bankSize ?? (mingle ? 2 + rng.int(2) : undefined), ...sizes });
-        if (opt.bankDecoys) decoys = catalogBank(rng, { count: opt.bankDecoys, ...sizes, exclude: bank });
+        if (match) {
+          // Match + Shape Bank: tile with 1 shape so every region matches, and always include
+          // at least 1 decoy shape in the bank so the Match rule stays meaningful (> 1 shape).
+          const minS = Math.max(2, sizes.minSize, precisionN ?? opt.minSize ?? 3);
+          const maxS = Math.max(minS, sizes.maxSize ?? precisionN ?? opt.maxSize ?? 6);
+          bank = catalogBank(rng, { count: 1, minSize: minS, maxSize: maxS, rectangles });
+          const decoyCount = Math.max(1, opt.bankDecoys ?? (1 + rng.int(2)));
+          decoys = catalogBank(rng, { count: decoyCount, minSize: sizes.minSize, maxSize: sizes.maxSize ?? maxS, rectangles, exclude: bank });
+          if (!decoys.length) {
+            decoys = catalogBank(rng, { count: 1, minSize: nonBoxy ? 3 : 2, maxSize: 6, rectangles, exclude: bank });
+          }
+        } else {
+          // Mingle needs at least two shapes to alternate between
+          bank = catalogBank(rng, { count: opt.bankSize ?? (mingle ? 2 + rng.int(2) : undefined), ...sizes });
+          if (opt.bankDecoys) decoys = catalogBank(rng, { count: opt.bankDecoys, ...sizes, exclude: bank });
+        }
       }
       // Every region the same size (Precision), or bank shapes whose sizes
       // share a factor: the board's cell count must be a multiple of it. The
       // original cuts its boards to size; so do we, from the outside in.
       const unit = precisionN ?? (useBank && !loopy && bank.length ? bank.map(shapeSize).reduce(gcd) : 1);
-      // Match: every region one shape, so one shape from the catalogue tiles the board
+      // Match: every region one shape, so one shape from the catalogue tiles the board.
+      // Respect boxy/nonBoxy constraints when picking the single shape.
       if (match && !useBank) {
-        bank = catalogBank(rng, { count: 1, minSize: Math.max(2, roseK, precisionN ?? opt.minSize ?? 3), maxSize: precisionN ?? opt.maxSize ?? 6 });
+        const rectangles = boxy ? true : nonBoxy ? false : undefined;
+        const minS = Math.max(2, roseK, nonBoxy ? 3 : 2, precisionN ?? opt.minSize ?? 3);
+        const maxS = Math.max(minS, precisionN ?? opt.maxSize ?? 6);
+        bank = catalogBank(rng, { count: 1, minSize: minS, maxSize: maxS, rectangles });
       }
       if (mismatch && precisionN !== undefined && precisionN <= 8) {
         const maxCells = allPolyominoes(precisionN).length * precisionN;
@@ -653,7 +676,7 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
       // Cell clues share out the cells (one symbol each), so which cells the rose
       // symbols land on decides how much the numbers can say. Re-deal a few times
       // before giving up on this solution.
-      const hasCellClues = opt.rules.some((r) => r === 'areaNumber' || r === 'polyomino' || r === 'palisade' || r === 'fenceShape');
+      const hasCellClues = opt.rules.some((r) => r === 'areaNumber' || r === 'polyomino' || r === 'palisade' || r === 'fenceShape' || r === 'compass');
       for (let redeal = 0; !pinRes.unique && roseK > 0 && hasCellClues && redeal < 8; redeal++) {
         if (deadlineMs !== undefined && Date.now() >= deadlineMs) break;
         units = derive();
@@ -731,12 +754,16 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
     const kept = minimised.kept;
     let analysis = minimised.analysis;
     if (wallMode && !wallsFirst) analysis = minimiseWalls(flatten(kept), analysis, new Set(kept));
-    const puzzle = mkPuzzle(flatten(kept));
+    const finalClues = flatten(kept);
+    const finalWalls = withMarkerWalls(finalClues, walls);
+    const puzzle: Puzzle = { width: g.w, height: g.h, clues: finalClues };
+    if (g.holes.length) puzzle.holes = g.holes.slice();
+    if (finalWalls.length) puzzle.walls = finalWalls;
     // Nothing left to vary on this solution (no removable local clues, say):
     // move on rather than spend the remaining orders on the same puzzle.
     // Canonicalize order so shuffled identical clue/wall sets are recognized as duplicates.
     const sigClues = puzzle.clues.map((c) => JSON.stringify(c)).sort();
-    const sigWalls = walls.map((w) => (w.a < w.b ? `${w.a}:${w.b}` : `${w.b}:${w.a}`)).sort();
+    const sigWalls = finalWalls.map((w) => (w.a < w.b ? `${w.a}:${w.b}` : `${w.b}:${w.a}`)).sort();
     const signature = `${sigClues.join('|')}#${sigWalls.join('|')}`;
     if (seen.has(signature)) order = ordersPerSolution;
     seen.add(signature);
@@ -802,6 +829,31 @@ export function autoSizeBand(width: number, height: number, starLo: number, star
 function gcd(a: number, b: number): number {
   while (b) [a, b] = [b, a % b];
   return a;
+}
+
+/**
+ * Ensure every edge carrying a border-marker clue (`difference`, `inequality`,
+ * `gemini`, `delta`) always has a fixed border in the generated puzzle.
+ */
+function withMarkerWalls(clues: readonly Clue[], baseWalls: readonly EdgeRef[]): EdgeRef[] {
+  const out: EdgeRef[] = [];
+  const seen = new Set<string>();
+  const add = (w: EdgeRef) => {
+    const a = w.a < w.b ? w.a : w.b;
+    const b = w.a < w.b ? w.b : w.a;
+    const k = `${a}:${b}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    out.push({ a, b });
+  };
+  for (let i = 0; i < baseWalls.length; i++) add(baseWalls[i]);
+  for (let i = 0; i < clues.length; i++) {
+    const c = clues[i];
+    if (c.type === 'difference' || c.type === 'inequality' || c.type === 'gemini' || c.type === 'delta') {
+      add(c.edge);
+    }
+  }
+  return out;
 }
 
 /** Every border of a solution as fixed walls (the starting point of wall mode). */

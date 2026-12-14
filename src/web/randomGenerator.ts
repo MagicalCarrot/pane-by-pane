@@ -20,6 +20,7 @@ export const RANDOM_GENERATOR_RULES: readonly RuleKind[] = [
   'match',
   'mismatch',
   'fenceShape',
+  'compass',
   'watchtower',
   'bricky',
   'loopy',
@@ -32,6 +33,7 @@ const ANCHOR_RULES: readonly RuleKind[] = [
   'shapeBank',
   'polyomino',
   'fenceShape',
+  'compass',
   'rose',
   'gemini',
   'delta',
@@ -40,12 +42,11 @@ const ANCHOR_RULES: readonly RuleKind[] = [
   'nonBoxy',
   'mingle',
   'watchtower',
-  'match',
   'mismatch',
 ];
 
-const SYMBOL_BACKBONES: readonly RuleKind[] = ['areaNumber', 'polyomino', 'fenceShape'];
-const SIZE_BACKBONES: readonly RuleKind[] = ['areaNumber', 'range', 'shapeBank', 'polyomino', 'rose', 'fenceShape'];
+const SYMBOL_BACKBONES: readonly RuleKind[] = ['areaNumber', 'polyomino', 'fenceShape', 'compass'];
+const SIZE_BACKBONES: readonly RuleKind[] = ['areaNumber', 'range', 'shapeBank', 'polyomino', 'rose', 'fenceShape', 'compass'];
 
 function randInt(rand: () => number, lo: number, hi: number): number {
   return lo + Math.floor(rand() * (hi - lo + 1));
@@ -125,7 +126,7 @@ export function buildTrueRandomOptions(
     if (conflict === 'solitude-needs-symbols') {
       const sym = shuffled(SYMBOL_BACKBONES, rand).find((r) => !rules.includes(r) && ruleConflict([...rules, r]) === null);
       if (sym) rules.push(sym);
-    } else if (conflict === 'boxy-needs-size' || conflict === 'loopy-needs-size') {
+    } else if (conflict === 'boxy-needs-size' || conflict === 'loopy-needs-size' || conflict === 'match-needs-size') {
       const sz = shuffled(SIZE_BACKBONES, rand).find((r) => !rules.includes(r) && ruleConflict([...rules, r]) === null);
       if (sz) rules.push(sz);
     }

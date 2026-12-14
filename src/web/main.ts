@@ -36,6 +36,12 @@ const genCancelBtn = $<HTMLButtonElement>('gen-cancel');
 const info = $('info');
 const starsEl = $('stars');
 const difficultyBadgeEl = $('difficulty-badge');
+const timerBoxEl = $('timer-box');
+const timerDisplayEl = $('timer-display');
+const timerToggleBtn = $<HTMLButtonElement>('timer-toggle');
+const pauseOverlayEl = $('pause-overlay');
+const pauseResumeBtn = $<HTMLButtonElement>('pause-resume');
+const goalAreaEl = $('goal-area');
 const rulesInfo = $('rules-info');
 const statusEl = $('status');
 const doneEl = $('done');
@@ -141,6 +147,7 @@ function applyLanguageUi(): void {
     buildGoalBar(current.puzzle, current.stars);
     revealBtn.textContent = board.reveal ? M.hideSolution : M.reveal;
     resetHint();
+    updateTimerUi();
     if (board.reveal) setStatus(M.revealing);
     else refreshStatus();
   }
@@ -163,6 +170,99 @@ interface Current {
   presetKey?: string;
 }
 let current: Current | null = null;
+let timerElapsedMs = 0;
+let timerLastTick = 0;
+let timerPaused = false;
+let timerSolved = false;
+let timerInterval: number | null = null;
+
+function formatTimer(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad2 = (n: number) => (n < 10 ? `0${n}` : String(n));
+  return h > 0 ? `${h}:${pad2(m)}:${pad2(s)}` : `${pad2(m)}:${pad2(s)}`;
+}
+
+function currentElapsedMs(): number {
+  if (timerInterval !== null && !timerPaused && !timerSolved) {
+    return timerElapsedMs + Math.max(0, Date.now() - timerLastTick);
+  }
+  return timerElapsedMs;
+}
+
+function updateTimerUi(): void {
+  timerBoxEl.hidden = !current;
+  timerDisplayEl.textContent = formatTimer(currentElapsedMs());
+  const label = timerPaused ? M.timerResume : M.timerStop;
+  timerToggleBtn.textContent = label;
+  timerToggleBtn.title = label;
+  timerToggleBtn.setAttribute('aria-label', label);
+  timerToggleBtn.disabled = !current || timerSolved;
+  pauseOverlayEl.hidden = !timerPaused;
+  goalAreaEl.classList.toggle('is-paused', timerPaused);
+}
+
+function stopTimerInterval(): void {
+  if (timerInterval !== null) {
+    timerElapsedMs += Math.max(0, Date.now() - timerLastTick);
+    clearInterval(timerInterval);
+    timerInterval = null;
+  }
+}
+
+function startTimerInterval(): void {
+  if (timerInterval !== null || timerPaused || timerSolved || !current) return;
+  timerLastTick = Date.now();
+  timerInterval = window.setInterval(() => {
+    timerDisplayEl.textContent = formatTimer(currentElapsedMs());
+  }, 250);
+}
+
+function resetPuzzleTimer(alreadySolved = false): void {
+  stopTimerInterval();
+  timerElapsedMs = 0;
+  timerPaused = false;
+  timerSolved = alreadySolved;
+  if (!alreadySolved) startTimerInterval();
+  updateTimerUi();
+}
+
+function pausePuzzleTimer(): void {
+  if (!current || timerSolved || timerPaused) return;
+  stopTimerInterval();
+  timerPaused = true;
+  board.cancelInteraction();
+  updateTimerUi();
+  updateButtons();
+}
+
+function resumePuzzleTimer(): void {
+  if (!current || !timerPaused) return;
+  timerPaused = false;
+  if (!timerSolved) startTimerInterval();
+  updateTimerUi();
+  updateButtons();
+}
+
+function setTimerSolved(solved: boolean): void {
+  if (solved === timerSolved) return;
+  timerSolved = solved;
+  if (solved) {
+    stopTimerInterval();
+    timerPaused = false;
+  } else if (!timerPaused) {
+    startTimerInterval();
+  }
+  updateTimerUi();
+}
+
+timerToggleBtn.addEventListener('click', () => {
+  if (timerPaused) resumePuzzleTimer();
+  else pausePuzzleTimer();
+});
+pauseResumeBtn.addEventListener('click', resumePuzzleTimer);
 const idleWorkers: Worker[] = [];
 let activeWorkers: Worker[] = [];
 let genRunId = 0;
@@ -282,7 +382,7 @@ function readOptions(): GenerateOptions {
     seed: parseSeedInput(seedText),
     mask: $<HTMLInputElement>('mask').checked ? 'symmetric' : 'rect',
     walls: $<HTMLInputElement>('walls').checked,
-    roseSymbols: clampInt(num('rose'), 1, 4, 2),
+    roseSymbols: clampInt(num('rose'), 1, 5, 2),
     attempts: large ? 120 : 300,
     maxMs: large ? 25_000 : 20_000,
   };
@@ -337,7 +437,7 @@ function optionsFromHash(): GenerateOptions | null {
     stars: normalizeStars(lo, Number.isFinite(hi) ? hi : lo),
     mask: q.get('mask') === '1' ? 'symmetric' : 'rect',
     walls: q.get('walls') === '1',
-    roseSymbols: clampInt(Number(q.get('rose') ?? 2), 1, 4, 2),
+    roseSymbols: clampInt(Number(q.get('rose') ?? 2), 1, 5, 2),
     seed: parsedSeed,
     attempts: large ? 120 : 300,
     maxMs: large ? 25_000 : 20_000,
@@ -1092,6 +1192,8 @@ function loadPuzzle(p: Puzzle, solution: Int32Array, stars: number, difficulty: 
   refreshDifficultyDisplay(stars, difficulty);
   buildRulesInfo(p);
   buildGoalBar(p, stars);
+  const initialComplete = checkCompletion(current.engine, ps).done;
+  resetPuzzleTimer(initialComplete);
   refreshStatus();
   if (errorMode.value === 'always') {
     const v = findViolations(p, ps);
@@ -1283,6 +1385,7 @@ function refreshStatus(): void {
     }
   }
   board.setComplete(c.done && !board.reveal && !hypothesis);
+  setTimerSolved(c.done && !board.reveal && !hypothesis);
   const wasDone = !doneEl.hidden;
   const showDone = c.done && !hypothesis;
   doneEl.hidden = !showDone;
@@ -1344,16 +1447,16 @@ function onChange(): void {
 function updateButtons(): void {
   for (const id of ['undo', 'redo', 'clear', 'undo-mobile', 'redo-mobile', 'reveal', 'check', 'hint']) $<HTMLButtonElement>(id).disabled = !current;
   if (!current) return;
-  const revealing = board.reveal !== null;
-  $<HTMLButtonElement>('undo').disabled = !current.ps.canUndo || revealing;
-  $<HTMLButtonElement>('redo').disabled = !current.ps.canRedo || revealing;
-  $<HTMLButtonElement>('undo-mobile').disabled = !current.ps.canUndo || revealing;
-  $<HTMLButtonElement>('redo-mobile').disabled = !current.ps.canRedo || revealing;
-  $<HTMLButtonElement>('clear').disabled = current.ps.isEmpty() || revealing;
-  $<HTMLButtonElement>('check').disabled = revealing || errorMode.value === 'off';
-  $<HTMLButtonElement>('hint').disabled = revealing;
-  revealBtn.disabled = hypothesis !== null;
-  $<HTMLButtonElement>('hypothesis').disabled = hypothesis !== null || revealing;
+  const blocked = board.reveal !== null || timerPaused;
+  $<HTMLButtonElement>('undo').disabled = !current.ps.canUndo || blocked;
+  $<HTMLButtonElement>('redo').disabled = !current.ps.canRedo || blocked;
+  $<HTMLButtonElement>('undo-mobile').disabled = !current.ps.canUndo || blocked;
+  $<HTMLButtonElement>('redo-mobile').disabled = !current.ps.canRedo || blocked;
+  $<HTMLButtonElement>('clear').disabled = current.ps.isEmpty() || blocked;
+  $<HTMLButtonElement>('check').disabled = blocked || errorMode.value === 'off';
+  $<HTMLButtonElement>('hint').disabled = blocked;
+  revealBtn.disabled = hypothesis !== null || timerPaused;
+  $<HTMLButtonElement>('hypothesis').disabled = hypothesis !== null || blocked;
 }
 
 // -- wiring --------------------------------------------------------------------------
@@ -1368,6 +1471,7 @@ function conflictMessage(conflict: RuleConflict): string {
     'gemini-mingle': M.warnGeminiMingle,
     'match-mismatch': M.warnMatchMismatch,
     'match-shapes': M.warnMatchShapes,
+    'match-needs-size': M.warnMatchNeedsSize,
     'mismatch-gemini': M.warnMismatchGemini,
     'loopy-needs-size': M.warnLoopyNeedsSize,
   }[conflict];
@@ -1443,22 +1547,50 @@ $('done-new').addEventListener('click', () => {
   $<HTMLInputElement>('seed').value = '';
   generateFromForm();
 });
+function buildExportPuzzlePack(cur: Current): { filename: string; pack: PresetPack } {
+  const { width, height } = cur.puzzle;
+  const seedVal = lastGenSummary?.seed;
+  const id = seedVal !== undefined ? `custom-${width}x${height}-${seedVal}` : `custom-${width}x${height}-${Date.now()}`;
+  const title = seedVal !== undefined ? `${width}×${height} · #${seedVal}` : `${width}×${height}`;
+  const filename = seedVal !== undefined
+    ? `pane-by-pane-${width}x${height}-${seedVal}.json`
+    : `pane-by-pane-${width}x${height}.json`;
+  const pack: PresetPack = {
+    version: 1,
+    name: `Pane by Pane (${title})`,
+    levels: [{
+      id,
+      title,
+      puzzle: cur.puzzle,
+      solution: Array.from(cur.solution),
+      stars: cur.stars,
+      difficulty: cur.difficulty,
+    }],
+  };
+  return { filename, pack };
+}
+
 let shareTimer: number | null = null;
-$('done-share').addEventListener('click', async () => {
-  if (current?.presetKey) {
+$('done-share').addEventListener('click', () => {
+  if (!current) return;
+  if (current.presetKey) {
     openLevelBrowser();
     return;
   }
-  const url = location.href;
   const btn = $<HTMLButtonElement>('done-share');
   try {
-    if (navigator.share) {
-      await navigator.share({ title: 'pane by pane', url });
-      return;
-    }
-    await navigator.clipboard.writeText(url);
+    const { filename, pack } = buildExportPuzzlePack(current);
+    const blob = new Blob([JSON.stringify(pack, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch {
-    return; // cancelled, or no clipboard: the address bar still has the link
+    return;
   }
   btn.textContent = M.copied;
   if (shareTimer !== null) clearTimeout(shareTimer);
@@ -1678,7 +1810,7 @@ revealDialog.addEventListener('click', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
-  if (!current) return;
+  if (!current || timerPaused) return;
   const target = e.target as HTMLElement | null;
   const isEditable = Boolean(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable));
   const hasDialog = Boolean(document.querySelector('dialog[open]'));

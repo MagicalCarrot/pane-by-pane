@@ -197,15 +197,25 @@ test('findViolations detects paint-only palisade, fenceShape, bricky, and loopy 
   assert.equal(findViolations(loopy, psLoopy).cells.size, 4);
 });
 
-test('nextHint hints unmarked init edges (gemini/watchtower) instead of returning null', () => {
-  const puzzle: Puzzle = { width: 2, height: 1, clues: [{ type: 'gemini', edge: { a: 0, b: 1 } }] };
+test('nextHint hints unmarked init edges (rose/palisade) and marker edges are auto-fixed in PlayerState', () => {
+  // Border-marker clues (gemini/delta/inequality/difference) are immediately fixed borders in PlayerState
+  const gemPuzzle: Puzzle = { width: 2, height: 1, clues: [{ type: 'gemini', edge: { a: 0, b: 1 } }] };
+  const psGem = new PlayerState(gemPuzzle);
+  assert.equal(psGem.fixed[0], 1);
+
+  // Unmarked init edge (rose same-symbol wall) is hinted instead of returning null
+  const puzzle: Puzzle = {
+    width: 2,
+    height: 1,
+    clues: [{ type: 'rose', symbolCount: 1, symbols: [{ cell: 0, symbol: 0 }, { cell: 1, symbol: 0 }] }],
+  };
   const eng = createEngine(puzzle);
   const ps = new PlayerState(puzzle);
   const sol = Int32Array.from([0, 1]);
   const h = nextHint(eng, ps, sol);
   assert.ok(h && h.kind === 'step');
   assert.equal(h.value, 'wall');
-  assert.equal(h.technique, 'marker-wall');
+  assert.equal(h.technique, 'same-symbol');
   // Once marked, puzzle is complete and nextHint returns null
   ps.setEdge(h.edge, WALL);
   assert.equal(nextHint(eng, ps, sol), null);

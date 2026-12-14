@@ -554,6 +554,8 @@ function explain(technique: string, value: 'wall' | 'join', A: string, B: string
       return h.boxyFill(A);
     case 'palisade':
       return h.palisade;
+    case 'compass':
+      return h.compass;
     case 'mismatch-count':
       return h.mismatchCount;
     case 'bricky':

@@ -107,6 +107,14 @@ export class PlayerState {
       const e = edgeBetween(this.grid, w.a, w.b);
       if (e >= 0) this.fixed[e] = 1;
     }
+    // Border-marker clues always sit on a region boundary: treat their edge as a fixed border
+    // for official presets, custom JSON imports, and generated puzzles alike.
+    for (const c of puzzle.clues) {
+      if (c.type === 'difference' || c.type === 'inequality' || c.type === 'gemini' || c.type === 'delta') {
+        const e = edgeBetween(this.grid, c.edge.a, c.edge.b);
+        if (e >= 0) this.fixed[e] = 1;
+      }
+    }
     this.stamp = new Int32Array(this.grid.cells + this.grid.edges);
   }
 

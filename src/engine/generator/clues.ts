@@ -40,6 +40,8 @@ export interface ClueOptions {
   markersPerPair?: number;
   /** Palisade: max tile candidates per region (default: every cell) */
   palisadesPerRegion?: number;
+  /** Compass: max compass candidates per region (default: 2 when combined with other cell clues, else every cell) */
+  compassesPerRegion?: number;
   /** Watchtower: max vertex candidates per region (default 2) */
   towersPerRegion?: number;
 }
@@ -52,6 +54,54 @@ export function palisadeSides(g: Grid, labels: Labels, cell: number): number {
     if (n < 0 || labels[n] !== labels[cell]) sides |= 1 << dir;
   }
   return sides;
+}
+
+/** Compass directional counts for `cell` within its `region`. */
+export function compassClueFor(g: Grid, region: readonly number[], cell: number): { type: 'compass'; cell: number; up: number; down: number; left: number; right: number } {
+  const x = cell % g.w;
+  const y = (cell - x) / g.w;
+  let up = 0;
+  let down = 0;
+  let left = 0;
+  let right = 0;
+  for (let i = 0; i < region.length; i++) {
+    const c = region[i];
+    if (c === cell) continue;
+    const px = c % g.w;
+    const py = (c - px) / g.w;
+    if (py < y) up++;
+    else if (py > y) down++;
+    if (px < x) left++;
+    else if (px > x) right++;
+  }
+  return { type: 'compass', cell, up, down, left, right };
+}
+
+/** Weaker partial-direction variants of a compass clue (blanking 1–2 directions with -1). */
+function weakerCompasses(
+  clue: { type: 'compass'; cell: number; up: number; down: number; left: number; right: number },
+  rng: Rng,
+  allowBlank: boolean,
+): Clue[][] {
+  const dirs = ['up', 'down', 'left', 'right'] as const;
+  const out: Clue[][] = [];
+  // Try dropping 2 directions first (leaving 2 orthogonal directions), then dropping 1 direction.
+  const pairs: [typeof dirs[number], typeof dirs[number]][] = rng.shuffle([
+    ['up', 'left'],
+    ['up', 'right'],
+    ['down', 'left'],
+    ['down', 'right'],
+  ]);
+  for (const [d1, d2] of pairs.slice(0, 2)) {
+    out.push([{ ...clue, [d1]: -1, [d2]: -1 }]);
+  }
+  for (const d of rng.shuffle([...dirs]).slice(0, 2)) {
+    out.push([{ ...clue, [d]: -1 }]);
+  }
+  if (allowBlank) {
+    out.push([{ type: 'compass', cell: clue.cell, up: -1, down: -1, left: -1, right: -1 }]);
+  }
+  return out;
 }
 
 export function deriveClueUnits(g: Grid, labels: Labels, rng: Rng, opt: ClueOptions): ClueUnit[] {
@@ -101,16 +151,22 @@ export function deriveClueUnits(g: Grid, labels: Labels, rng: Rng, opt: ClueOpti
     if (has('polyomino')) kinds.push('polyomino');
     if (has('palisade')) kinds.push('palisade');
     if (has('fenceShape')) kinds.push('fenceShape');
+    if (has('compass')) kinds.push('compass');
     if (kinds.length && !has('rose')) {
       for (const r of regions.keys()) {
         const [cell] = someCells(r, 1);
         const kind = rng.pick(kinds);
-        const clue: Clue =
-          kind === 'areaNumber' ? { type: 'areaNumber', cell, value: sizes[r] }
-          : kind === 'polyomino' ? { type: 'polyomino', cell, shape: keys[r] }
-          : kind === 'fenceShape' ? { type: 'fenceShape', cell, sides: canonicalFenceSides(palisadeSides(g, labels, cell)) }
-          : { type: 'palisade', cell, sides: palisadeSides(g, labels, cell) };
-        units.push({ kind, clues: [clue], required: true });
+        if (kind === 'compass') {
+          const clue = compassClueFor(g, regions[r], cell);
+          units.push({ kind, clues: [clue], weaker: weakerCompasses(clue, rng, true), required: true });
+        } else {
+          const clue: Clue =
+            kind === 'areaNumber' ? { type: 'areaNumber', cell, value: sizes[r] }
+            : kind === 'polyomino' ? { type: 'polyomino', cell, shape: keys[r] }
+            : kind === 'fenceShape' ? { type: 'fenceShape', cell, sides: canonicalFenceSides(palisadeSides(g, labels, cell)) }
+            : { type: 'palisade', cell, sides: palisadeSides(g, labels, cell) };
+          units.push({ kind, clues: [clue], required: true });
+        }
       }
       units.push({ kind: 'solitude', clues: [{ type: 'solitude' }], required: true });
     }
@@ -146,6 +202,17 @@ export function deriveClueUnits(g: Grid, labels: Labels, rng: Rng, opt: ClueOpti
     }
   }
 
+  if (has('compass')) {
+    for (const r of regions.keys()) {
+      const avail = regions[r].filter((c) => !taken.has(c)).length;
+      const limit = opt.compassesPerRegion ?? (has('areaNumber') ? Math.max(1, Math.floor(avail / 2)) : Math.min(avail, Math.max(2, Math.ceil(sizes[r] / 2))));
+      for (const cell of someCells(r, limit)) {
+        const clue = compassClueFor(g, regions[r], cell);
+        units.push({ kind: 'compass', clues: [clue], weaker: weakerCompasses(clue, rng, false) });
+      }
+    }
+  }
+
   if (has('areaNumber')) {
     for (const r of regions.keys()) {
       for (const cell of someCells(r, opt.numbersPerRegion ?? sizes[r])) {
@@ -172,7 +239,9 @@ export function deriveClueUnits(g: Grid, labels: Labels, rng: Rng, opt: ClueOpti
 
     if (has('shapeBank')) {
       const shapes = [...new Set([...keys, ...(opt.bankDecoys ?? [])])];
-      units.push({ kind: 'shapeBank', clues: [{ type: 'shapeBank', shapes: rng.shuffle(shapes) }] });
+      if (!has('match') || shapes.length > 1) {
+        units.push({ kind: 'shapeBank', clues: [{ type: 'shapeBank', shapes: rng.shuffle(shapes) }], required: has('match') || undefined });
+      }
     }
 
     if (has('gemini') || has('delta')) {

@@ -116,13 +116,14 @@ test('solitude, boxy and area-marker violations', () => {
     for (const c of cells.slice(1)) ps5.extend(c, r);
   }
   assert.equal(findViolations(ineq, ps5).cells.size, 2, 'cells 2 and 3 have equal areas but a difference of 1 is marked');
-  const ps6 = new PlayerState(ineq);
+  const ineqOnly: Puzzle = { width: 4, height: 1, clues: [{ type: 'inequality', edge: { a: 1, b: 2 }, larger: 'a' }] };
+  const ps6 = new PlayerState(ineqOnly);
   for (const cells of [[0], [1], [2, 3]]) {
     enclose(ps6, cells);
     const r = ps6.newRegion(cells[0]);
     for (const c of cells.slice(1)) ps6.extend(c, r);
   }
-  assert.deepEqual([...findViolations(ineq, ps6).cells].sort(), [1, 2, 3], 'the left side of the sign is not larger');
+  assert.deepEqual([...findViolations(ineqOnly, ps6).cells].sort(), [1, 2, 3], 'the left side of the sign is not larger');
 });
 
 test('compass violations, solitude compass counting, multiple edge markers and intersected shape banks', () => {
