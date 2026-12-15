@@ -15,6 +15,11 @@
   - **Logical solve rate**: 59.2% (727/1229) → **74.5% (916/1229)** (`Broken=0`, `WrongSol=0`), including `Zone3 / 1-tatami` (37% → 84%), `Zone3 / 3-vertex-radar` (24% → 76%), `Zone1 / 10-same-shape-no-touch` → 95%, and `Zone3 / 6-compass-main` (18% → 48%).
   - **1–7★ rating accuracy**: Exact star match **23.8% → 43.1%** (`40.8%` 5-fold CV); within ±1★ **57.0% → 85.4%** (`85.4%` 5-fold CV).
 - Added unit tests for all new deduction skills and skill-weight monotonicity in `tests/deduction-skills.test.ts`.
+- **Post-Completion Step-by-Step Logical Walkthrough (`src/engine/walkthrough.ts`, `src/web/walkthroughUi.ts`, `src/web/board.ts`)**:
+  - Added `Logical Solution` (`#done-walkthrough`) option upon puzzle completion to inspect the full verified solution step by step (`buildWalkthrough` with localized explanations in `zh`/`en`/`ko`, search fallback when direct local deductions exhaust, and `TECHNIQUE_TO_LESSON` guide links).
+  - Added canvas highlights in `Board.draw()` (`WalkthroughOverlay`) showing focused cells/components, supporting amber context borders/clue edges, target crimson borders, emerald join dashes + perpendicular bridges, and target vertex rings.
+  - Added the Sudoku.coach-style interactive chatbox panel (`#walkthrough-panel`) with two-beat **Explain → Apply → Next** cycling, `Prev`/`|<`/`>|`/`Back to Board` navigation, clickable chat step history, keyboard shortcuts (`ArrowRight`/`Space`/`ArrowLeft`/`Escape`), and **"Open in Guide →"** links jumping directly to the matching lesson.
+  - Added unit tests for technique-to-lesson coverage, step transition soundness across 21 official rule sets, stained-glass edge rendering (`playerStateFromEdges`), and HTML/UI wiring in `tests/walkthrough.test.ts`.
 
 ## v1.2.0 (since commit `f858172`)
 

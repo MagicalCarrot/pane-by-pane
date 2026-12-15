@@ -306,10 +306,27 @@
             <div id="status"></div>
             <div id="done" hidden>
               <button type="button" id="done-new" class="primary" data-i18n="newWindow">새 창 만들기</button>
+              <button type="button" id="done-walkthrough" data-i18n="wtButton">논리 풀이 보기</button>
               <button type="button" id="done-share" data-i18n="share">퍼즐 공유</button>
             </div>
           </div>
           <div id="chapter-done" class="chapter-done" hidden role="status"></div>
+          <section id="walkthrough-panel" class="walkthrough-panel" hidden aria-label="Logical walkthrough">
+            <div class="wt-header">
+              <div class="wt-header-left">
+                <strong id="walkthrough-title">단계별 논리 풀이</strong>
+                <span id="walkthrough-progress" class="wt-progress">1 / 1</span>
+              </div>
+              <button type="button" id="walkthrough-close" class="wt-close-btn">보드로 돌아가기</button>
+            </div>
+            <div id="walkthrough-chat" class="wt-chat" role="log" aria-live="polite"></div>
+            <div class="wt-controls">
+              <button type="button" id="walkthrough-first" class="wt-nav-icon" title="Restart walkthrough">|&lt;</button>
+              <button type="button" id="walkthrough-prev">이전</button>
+              <button type="button" id="walkthrough-next" class="primary">다음</button>
+              <button type="button" id="walkthrough-last" class="wt-nav-icon" title="Jump to final solved board">&gt;|</button>
+            </div>
+          </section>
           <div id="hypothesis-bar" class="hypothesis-bar" hidden role="group" aria-label="Hypothesis tools">
             <span id="hypothesis-label">假设模式 · 暂不保存</span>
             <button type="button" id="hypothesis-commit" class="primary">采纳</button>

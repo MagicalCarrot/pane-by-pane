@@ -1,0 +1,358 @@
+import { JOIN as ENGINE_JOIN, WALL as ENGINE_WALL } from '../engine/state.ts';
+import type { Puzzle } from '../engine/types.ts';
+import {
+  buildWalkthrough,
+  explainWalkthroughStep,
+  type WalkthroughResult,
+} from '../engine/walkthrough.ts';
+import type { Board } from './board.ts';
+import { M, lang } from './i18n.ts';
+import { HUES, huePool, PlayerState, WALL as PLAYER_WALL } from './model.ts';
+import type { LessonId } from './tipScenes.ts';
+
+type Phase = 'explain' | 'applied';
+
+/**
+ * Convert an engine edge snapshot (`UNKNOWN=0, JOIN=1, WALL=2`) into a read-only
+ * `PlayerState` suitable for `board.reveal`. Draws all settled walls and paints
+ * any component that is joined (size >= 2) or completely enclosed by walls/frame.
+ */
+export function playerStateFromEdges(puzzle: Puzzle, edges: Uint8Array): PlayerState {
+  const ps = new PlayerState(puzzle);
+  const g = ps.grid;
+  for (let e = 0; e < g.edges; e++) {
+    if (edges[e] === ENGINE_WALL) ps.edge[e] = PLAYER_WALL;
+  }
+
+  const compOf = new Int32Array(g.cells).fill(-1);
+  const comps: { minCell: number; cells: number[]; closed: boolean }[] = [];
+  const queue: number[] = [];
+
+  for (let seed = 0; seed < g.cells; seed++) {
+    if (!g.active[seed] || compOf[seed] >= 0) continue;
+    const id = comps.length;
+    compOf[seed] = id;
+    queue.length = 0;
+    queue.push(seed);
+    let closed = true;
+    let minCell = seed;
+
+    for (let head = 0; head < queue.length; head++) {
+      const c = queue[head];
+      if (c < minCell) minCell = c;
+      const nbs = g.adj[c];
+      const es = g.adjEdge[c];
+      for (let i = 0; i < nbs.length; i++) {
+        const val = edges[es[i]];
+        if (val === ENGINE_JOIN) {
+          const nb = nbs[i];
+          if (compOf[nb] < 0) {
+            compOf[nb] = id;
+            queue.push(nb);
+          }
+        } else if (val !== ENGINE_WALL) {
+          closed = false;
+        }
+      }
+    }
+
+    comps.push({ minCell, cells: queue.slice(), closed });
+  }
+
+  const paintable = comps
+    .map((comp, id) => ({ comp, id }))
+    .filter(({ comp }) => comp.closed || comp.cells.length >= 2);
+  paintable.sort((a, b) => a.comp.minCell - b.comp.minCell);
+
+  const compPaintId = new Int32Array(comps.length);
+  const hueByPaint: number[] = [];
+  let nextPaintId = 1;
+
+  for (const { comp, id } of paintable) {
+    const used = new Set<number>();
+    for (const c of comp.cells) {
+      for (const nb of g.adj[c]) {
+        const oid = compOf[nb];
+        if (oid >= 0 && oid !== id && compPaintId[oid] > 0) {
+          used.add(hueByPaint[compPaintId[oid]]);
+        }
+      }
+    }
+    const pool = huePool(used);
+    const chosenHue = pool.length ? pool[comp.minCell % pool.length] : comp.minCell % HUES.length;
+    const pid = nextPaintId++;
+    compPaintId[id] = pid;
+    hueByPaint[pid] = chosenHue;
+    ps.hue[pid] = chosenHue;
+    for (const c of comp.cells) ps.paint[c] = pid;
+  }
+
+  return ps;
+}
+
+export interface WalkthroughUiOptions {
+  board: Board;
+  panel: HTMLElement;
+  titleEl: HTMLElement;
+  progressEl: HTMLElement;
+  chatEl: HTMLElement;
+  closeBtn: HTMLButtonElement;
+  firstBtn: HTMLButtonElement;
+  prevBtn: HTMLButtonElement;
+  nextBtn: HTMLButtonElement;
+  lastBtn: HTMLButtonElement;
+  onOpenGuide: (lessonId: LessonId) => void;
+  onStateChange: () => void;
+}
+
+export interface WalkthroughController {
+  isActive(): boolean;
+  open(puzzle: Puzzle): void;
+  close(silent?: boolean): void;
+  refreshLanguage(): void;
+  handleKeyDown(e: KeyboardEvent): boolean;
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+export function createWalkthroughController(opts: WalkthroughUiOptions): WalkthroughController {
+  let activePuzzle: Puzzle | null = null;
+  let result: WalkthroughResult | null = null;
+  let stepIndex = 0;
+  let maxReachedIndex = 0;
+  let phase: Phase = 'explain';
+  let active = false;
+
+  const isCompletedAll = (): boolean =>
+    Boolean(result && (result.steps.length === 0 || (stepIndex === result.steps.length - 1 && phase === 'applied')));
+
+  const updateStaticLabels = (): void => {
+    opts.titleEl.textContent = M.wtTitle;
+    opts.closeBtn.textContent = M.wtClose;
+    opts.firstBtn.title = M.wtFirstTitle;
+    opts.firstBtn.setAttribute('aria-label', M.wtFirstTitle);
+    opts.prevBtn.textContent = M.wtPrev;
+    opts.nextBtn.textContent = M.wtNext;
+    opts.lastBtn.title = M.wtLastTitle;
+    opts.lastBtn.setAttribute('aria-label', M.wtLastTitle);
+  };
+
+  const render = (): void => {
+    if (!active || !activePuzzle || !result) return;
+    updateStaticLabels();
+    const grid = opts.board.grid;
+    const steps = result.steps;
+    const g = grid ?? new PlayerState(activePuzzle).grid;
+
+    if (steps.length === 0) {
+      opts.board.reveal = playerStateFromEdges(activePuzzle, result.initialEdges);
+      opts.board.walkthrough = null;
+      opts.board.requestDraw();
+      opts.progressEl.textContent = '0 / 0';
+      opts.chatEl.replaceChildren(el('div', 'wt-bubble is-active wt-done-bubble', M.wtEmptyNote));
+      opts.firstBtn.disabled = true;
+      opts.prevBtn.disabled = true;
+      opts.nextBtn.disabled = true;
+      opts.lastBtn.disabled = true;
+      return;
+    }
+
+    const cur = steps[stepIndex];
+    const edges = phase === 'explain' ? cur.beforeEdges : cur.afterEdges;
+    opts.board.reveal = playerStateFromEdges(activePuzzle, edges);
+    opts.board.walkthrough = {
+      focusCells: cur.focusCells,
+      focusEdges: cur.focusEdges,
+      focusVertices: cur.focusVertices,
+      applied: phase === 'applied',
+    };
+    opts.board.requestDraw();
+
+    opts.progressEl.textContent = `${stepIndex + 1} / ${steps.length}`;
+    opts.firstBtn.disabled = stepIndex === 0 && phase === 'explain';
+    opts.prevBtn.disabled = stepIndex === 0 && phase === 'explain';
+    opts.nextBtn.disabled = stepIndex === steps.length - 1 && phase === 'applied';
+    opts.lastBtn.disabled = stepIndex === steps.length - 1 && phase === 'applied';
+
+    const bubbles: HTMLElement[] = [];
+    if (result.usedSearchFallback) {
+      bubbles.push(el('div', 'wt-banner', M.wtSearchBanner));
+    }
+
+    for (let i = 0; i <= maxReachedIndex && i < steps.length; i++) {
+      const s = steps[i];
+      const info = explainWalkthroughStep(s, activePuzzle, g, lang);
+      const isCurrent = i === stepIndex;
+      const isDone = i < stepIndex || (isCurrent && phase === 'applied');
+
+      const card = el(
+        'article',
+        `wt-bubble${isCurrent ? ' is-active' : ''}${isDone ? ' is-applied' : ''}`,
+      );
+      card.tabIndex = 0;
+      card.dataset.step = String(i);
+
+      const head = el('div', 'wt-bubble-head');
+      const num = el('span', 'wt-step-num', `#${i + 1}`);
+      const title = el('strong', 'wt-skill-name', info.title);
+      const statusText = isDone ? M.wtPhaseApplied : isCurrent ? M.wtPhaseInspect : M.wtPhaseApplied;
+      const badge = el(
+        'span',
+        `wt-badge${isDone ? ' is-done' : isCurrent ? ' is-pending' : ''}${s.technique === 'complete-search' ? ' is-search' : ''}`,
+        s.technique === 'complete-search' && !isDone ? M.wtSearchBadge : statusText,
+      );
+      head.append(num, title, badge);
+
+      const body = el('p', 'wt-bubble-text', info.summary);
+      const foot = el('div', 'wt-bubble-foot');
+      const actionChip = el('span', 'wt-action-chip', info.actionLabel);
+      const guideBtn = el('button', 'wt-guide-link', M.wtGuide);
+      guideBtn.type = 'button';
+      guideBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        opts.onOpenGuide(info.lessonId as LessonId);
+      });
+      foot.append(actionChip, guideBtn);
+
+      card.append(head, body, foot);
+      card.addEventListener('click', () => {
+        if (isCurrent) {
+          phase = phase === 'applied' ? 'explain' : 'applied';
+        } else {
+          stepIndex = i;
+          phase = 'explain';
+        }
+        render();
+      });
+      card.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          stepIndex = i;
+          phase = 'explain';
+          render();
+        }
+      });
+      bubbles.push(card);
+    }
+
+    if (isCompletedAll()) {
+      bubbles.push(el('div', 'wt-bubble wt-done-bubble is-active', M.wtDoneNote));
+    }
+
+    opts.chatEl.replaceChildren(...bubbles);
+    const activeNode =
+      bubbles.find((b) => b.classList.contains('wt-done-bubble')) ??
+      bubbles.find((b) => b.classList.contains('is-active'));
+    if (activeNode && typeof activeNode.scrollIntoView === 'function') {
+      activeNode.scrollIntoView({ block: 'nearest' });
+    }
+  };
+
+  const next = (): void => {
+    if (!result || result.steps.length === 0) return;
+    if (phase === 'explain') {
+      phase = 'applied';
+    } else if (stepIndex < result.steps.length - 1) {
+      stepIndex++;
+      maxReachedIndex = Math.max(maxReachedIndex, stepIndex);
+      phase = 'explain';
+    } else {
+      return;
+    }
+    render();
+  };
+
+  const prev = (): void => {
+    if (!result || result.steps.length === 0) return;
+    if (phase === 'applied') {
+      phase = 'explain';
+    } else if (stepIndex > 0) {
+      stepIndex--;
+      phase = 'applied';
+    } else {
+      return;
+    }
+    render();
+  };
+
+  const goFirst = (): void => {
+    if (!result || result.steps.length === 0) return;
+    stepIndex = 0;
+    phase = 'explain';
+    render();
+  };
+
+  const goLast = (): void => {
+    if (!result || result.steps.length === 0) return;
+    stepIndex = result.steps.length - 1;
+    maxReachedIndex = result.steps.length - 1;
+    phase = 'applied';
+    render();
+  };
+
+  const close = (silent = false): void => {
+    if (!active) return;
+    active = false;
+    activePuzzle = null;
+    result = null;
+    opts.panel.hidden = true;
+    opts.board.walkthrough = null;
+    opts.board.reveal = null;
+    opts.board.requestDraw();
+    if (!silent) opts.onStateChange();
+  };
+
+  opts.nextBtn.addEventListener('click', next);
+  opts.prevBtn.addEventListener('click', prev);
+  opts.firstBtn.addEventListener('click', goFirst);
+  opts.lastBtn.addEventListener('click', goLast);
+  opts.closeBtn.addEventListener('click', () => close());
+
+  return {
+    isActive: () => active,
+    open(puzzle: Puzzle): void {
+      activePuzzle = puzzle;
+      result = buildWalkthrough(puzzle, { deadlineMs: Date.now() + 2500 });
+      stepIndex = 0;
+      maxReachedIndex = 0;
+      phase = 'explain';
+      active = true;
+      opts.panel.hidden = false;
+      render();
+      opts.onStateChange();
+    },
+    close,
+    refreshLanguage(): void {
+      if (active) render();
+    },
+    handleKeyDown(e: KeyboardEvent): boolean {
+      if (!active) return false;
+      if (e.metaKey || e.ctrlKey || e.altKey) return false;
+      if (e.key === 'ArrowRight' || e.key === ' ') {
+        e.preventDefault();
+        next();
+        return true;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        prev();
+        return true;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        close();
+        return true;
+      }
+      return false;
+    },
+  };
+}

@@ -118,6 +118,7 @@ export class Board {
   hint: Hint | Mistake | null = null;
   /** 1 = where to look, 2 = what to do */
   hintStage = 1;
+  walkthrough: WalkthroughOverlay | null = null;
   /** cells violating a rule (drawn with dark-red hatching) */
   errors: Set<number> = new Set();
   /** fixed walls the player painted across (drawn hatched) */
@@ -1194,6 +1195,20 @@ export class Board {
         ctx.fillRect(cellX(h.focus), cellY(h.focus), s, s);
       }
     }
+    if (this.walkthrough && this.walkthrough.focusCells.length > 0) {
+      ctx.save();
+      ctx.fillStyle = theme === 'dark' ? 'rgba(56,189,248,0.22)' : 'rgba(14,165,233,0.20)';
+      ctx.strokeStyle = theme === 'dark' ? 'rgba(125,211,252,0.65)' : 'rgba(2,132,199,0.55)';
+      ctx.lineWidth = Math.max(1.5, s * 0.045);
+      for (const c of this.walkthrough.focusCells) {
+        if (!g.active[c]) continue;
+        const x = cellX(c);
+        const y = cellY(c);
+        ctx.fillRect(x, y, s, s);
+        ctx.strokeRect(x + 1, y + 1, s - 2, s - 2);
+      }
+      ctx.restore();
+    }
 
     // clues, etched into the glass (they fade once the window is done)
     ctx.textAlign = 'center';
@@ -1497,6 +1512,107 @@ export class Board {
         ctx.font = `bold ${Math.round(s * sizeScale)}px sans-serif`;
         ctx.fillText(String(areaCount), cx, cy + 1);
       });
+    }
+
+    if (this.walkthrough) {
+      const wt = this.walkthrough;
+      const edgeCoords = (e: number): [number, number, number, number, boolean] => {
+        const a = g.edgeA[e];
+        const b = g.edgeB[e];
+        const ax = a % g.w;
+        const ay = (a - ax) / g.w;
+        const bx = b % g.w;
+        const by = (b - bx) / g.w;
+        if (ax === bx) {
+          const y = pad + Math.max(ay, by) * s;
+          const x = pad + ax * s;
+          return [x, y, x + s, y, true];
+        }
+        const x = pad + Math.max(ax, bx) * s;
+        const y = pad + ay * s;
+        return [x, y, x, y + s, false];
+      };
+
+      ctx.save();
+      ctx.lineCap = 'round';
+      // 1. Context edges (existing walls/clues supporting the deduction)
+      for (const fe of wt.focusEdges) {
+        if (fe.role !== 'context') continue;
+        const [x1, y1, x2, y2] = edgeCoords(fe.edge);
+        ctx.strokeStyle = theme === 'dark' ? 'rgba(251,191,36,0.75)' : 'rgba(217,119,6,0.68)';
+        ctx.lineWidth = Math.max(4, s * 0.16);
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+      }
+      // 2. Target deduced edges ('wall' or 'join')
+      for (const fe of wt.focusEdges) {
+        if (fe.role === 'context') continue;
+        const [x1, y1, x2, y2, horiz] = edgeCoords(fe.edge);
+        const mx = (x1 + x2) / 2;
+        const my = (y1 + y2) / 2;
+        if (fe.role === 'wall') {
+          ctx.strokeStyle = theme === 'dark' ? 'rgba(251,113,133,0.34)' : 'rgba(225,29,72,0.28)';
+          ctx.lineWidth = Math.max(9, s * 0.32);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+
+          ctx.strokeStyle = theme === 'dark' ? '#fb7185' : '#e11d48';
+          ctx.lineWidth = Math.max(3, s * 0.13);
+          ctx.setLineDash(wt.applied ? [] : [Math.max(4, s * 0.14), Math.max(3, s * 0.1)]);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        } else {
+          ctx.strokeStyle = theme === 'dark' ? 'rgba(52,211,153,0.28)' : 'rgba(5,150,105,0.22)';
+          ctx.lineWidth = Math.max(8, s * 0.28);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+
+          ctx.strokeStyle = theme === 'dark' ? '#34d399' : '#059669';
+          ctx.lineWidth = Math.max(2.5, s * 0.1);
+          ctx.setLineDash([Math.max(3, s * 0.12), Math.max(3, s * 0.1)]);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Perpendicular green join bridge across the edge midpoint
+          const half = Math.max(4, s * 0.17);
+          ctx.lineWidth = Math.max(2.5, s * 0.1);
+          ctx.beginPath();
+          if (horiz) {
+            ctx.moveTo(mx, my - half);
+            ctx.lineTo(mx, my + half);
+          } else {
+            ctx.moveTo(mx - half, my);
+            ctx.lineTo(mx + half, my);
+          }
+          ctx.stroke();
+        }
+      }
+      // 3. Focus vertices (Bricky / Loopy / Watchtower corners)
+      for (const v of wt.focusVertices) {
+        const vx = pad + v.x * s;
+        const vy = pad + v.y * s;
+        const r = Math.max(6, s * 0.22);
+        ctx.fillStyle = theme === 'dark' ? 'rgba(251,191,36,0.26)' : 'rgba(245,158,11,0.24)';
+        ctx.strokeStyle = theme === 'dark' ? '#fbbf24' : '#d97706';
+        ctx.lineWidth = Math.max(2, s * 0.07);
+        ctx.beginPath();
+        ctx.arc(vx, vy, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
     }
   }
 
@@ -2086,4 +2202,11 @@ export function edgeBadgeIcon(kind: 'gemini' | 'delta', size = 14): HTMLCanvasEl
     drawDeltaGlyph(ctx, mx, my, sq, '#fbf7ef');
   }
   return c;
+}
+
+export interface WalkthroughOverlay {
+  focusCells: readonly number[];
+  focusEdges: readonly { edge: number; role: 'wall' | 'join' | 'context' }[];
+  focusVertices: readonly { x: number; y: number }[];
+  applied: boolean;
 }
