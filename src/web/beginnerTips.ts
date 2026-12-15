@@ -94,6 +94,11 @@ function note(title: string, body: string, css: string): HTMLElement {
   return p;
 }
 
-export function renderBeginnerTips(container: HTMLElement, lang: Lang, puzzle?: Puzzle): void {
-  renderTipGallery(container, lang, puzzle);
+export function renderBeginnerTips(
+  container: HTMLElement,
+  lang: Lang,
+  puzzle?: Puzzle,
+  focusLessonId?: Parameters<typeof renderTipGallery>[3],
+): void {
+  renderTipGallery(container, lang, puzzle, focusLessonId);
 }

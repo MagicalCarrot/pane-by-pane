@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased (`feat/deduction-skills-walkthrough`)
+
+### Added
+- **Expanded Solving Guide (51 techniques across 19 rule groups)**: Added 31 new deduction techniques from the Glimmith deduction compendium (covering Cross-rule, Loopy, Bricky, Palisade, Rose Window, Gemini/Delta, Shape Bank/Polyomino, Area/Range/Precision, Mingle, Mismatch, Match, Solitude, Boxy, Non-Boxy, Size Separation, Inequality, Difference, Watchtower, and Compass) with 3-stage interactive diagrams in ZH/EN/KO while preserving the 20 existing tips unchanged.
+- **Rule-grouped navigation & cross-skill jump buttons**: Grouped the Solving Guide into collapsible sections per rule with rule-group filter pills and clickable **Related skills** jump buttons inside each card to navigate directly between linked techniques.
+
 ## v1.2.0 (since commit `f858172`)
 
 ### Fixed

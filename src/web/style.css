@@ -1651,6 +1651,45 @@ a {
   font-size: 22px; font-weight: 800; color: #fff; background: #a83f30;
 }
 .tip-sources { border-top: 1px solid var(--line); margin-top: 18px; }
+.tip-categories { max-height: 120px; overflow-y: auto; padding-bottom: 2px; }
+.tip-rule-section { margin-top: 14px; }
+.tip-rule-heading {
+  margin: 0 0 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--accent);
+}
+.tip-related {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+.tip-related-label { font-size: 12px; font-weight: 650; color: var(--muted); }
+.tip-jump-btn {
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: rgba(127, 110, 78, 0.08);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.tip-jump-btn:hover { border-color: var(--accent); color: var(--accent); }
+.tip-jump-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tip-card-pulse {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent);
+  transition: box-shadow 0.4s ease;
+}
 @media (max-width: 480px) {
   #tips-dialog .dialog-head { top: -12px; }
   .tip-filter { padding: 7px 9px; font-size: 12px; }
