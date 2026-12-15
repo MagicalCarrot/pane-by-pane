@@ -329,3 +329,119 @@ test('Match/Mismatch/Mingle/Rose/AreaBudget skills fire and SKILL_WEIGHT covers 
   assert.ok(st);
   assert.ok((allDeductions(eng, st) ?? []).length >= 0);
 });
+
+test('pocket-indivisible, pocket-exit, and reach-bridge join whole pockets without bifurcation', () => {
+  // 1. 7-cell sealed pocket (with a 2x2 cycle, so no bridges!) under Range min=4 -> pocket-indivisible
+  // 4x3 grid with 7-cell pocket: cells {0,1,2, 4,5,6, 8} (wall off {3,7,9,10,11} via holes)
+  const indPuz: Puzzle = {
+    width: 4,
+    height: 3,
+    holes: [3, 7, 9, 10, 11],
+    clues: [{ type: 'range', min: 4 }],
+  };
+  const { propTechs: indTechs, ds: indDs } = collectDirect(indPuz);
+  assert.ok(indTechs.has('pocket-indivisible'), `Expected pocket-indivisible, got ${[...indTechs]}`);
+  const indEng = createEngine(indPuz);
+  const indState = initialState(indEng);
+  assert.ok(indState);
+  assert.equal(indState.isComplete(), true);
+  assert.ok(indDs.every((d) => d.value === JOIN));
+
+  // 2. Single-exit 4-cell 2x2 loop {0,1,4,5} exiting solely via (1,2) on 4x2 under Range min=4 -> pocket-exit
+  // Note ok[4]=1 (so pocket-count does not fire) and {0,1,4,5} is a 2-edge-connected cycle (no internal bridges)!
+  const exitPuz: Puzzle = {
+    width: 4,
+    height: 2,
+    walls: [{ a: 5, b: 6 }],
+    clues: [{ type: 'range', min: 4 }],
+  };
+  const { ds: exitDs, propTechs: exitTechs } = collectDirect(exitPuz);
+  assert.ok(exitTechs.has('pocket-exit'), `Expected pocket-exit, got ${[...exitTechs]}`);
+  const exitEng = createEngine(exitPuz);
+  assert.ok(exitDs.some((d) => d.edge === edgeBetween(exitEng.grid, 0, 1) && d.value === JOIN && d.technique === 'pocket-exit'));
+  assert.ok(exitDs.some((d) => d.edge === edgeBetween(exitEng.grid, 4, 5) && d.value === JOIN && d.technique === 'pocket-exit'));
+
+  // 3. reach-bridge: comp at {0} (areaNumber 4) has two open exits: dead-end {4} (size 1) and
+  // bottleneck (0,1) -> {1,2,3} (spare room if {4} + {1,2,3} = 5 > 4), so reach is NOT tight,
+  // yet blocking (0,1) leaves only {0,4} (size 2 < 4)!
+  const rbPuz: Puzzle = {
+    width: 4,
+    height: 2,
+    holes: [5, 6, 7],
+    clues: [{ type: 'areaNumber', cell: 0, value: 4 }],
+  };
+  const { ds: rbDs, propTechs: rbTechs } = collectDirect(rbPuz);
+  assert.ok(rbTechs.has('reach-bridge'), `Expected reach-bridge, got ${[...rbTechs]}`);
+  const rbEng = createEngine(rbPuz);
+  assert.ok(rbDs.some((d) => d.edge === edgeBetween(rbEng.grid, 0, 1) && d.value === JOIN && d.technique === 'reach-bridge'));
+});
+
+test('shape-bank-geom, Mismatch+NonBoxy, Match closed-pinning, and Compass bounds work cleanly', () => {
+  const L3 = shapeFromName('L3');
+  const sbPuz: Puzzle = {
+    width: 3,
+    height: 2,
+    clues: [{ type: 'shapeBank', shapes: [L3] }],
+  };
+  const { ds: sbDs, propTechs: sbTechs } = collectDirect(sbPuz, (st, g) => {
+    st.setEdge(edgeBetween(g, 0, 1), JOIN);
+    st.setEdge(edgeBetween(g, 0, 3), JOIN);
+  });
+  assert.ok(sbTechs.has('shape-bank-geom'), `Expected shape-bank-geom, got ${[...sbTechs]}`);
+  const sbEng = createEngine(sbPuz);
+  assert.ok(sbDs.some((d) => d.edge === edgeBetween(sbEng.grid, 1, 2) && d.value === WALL));
+  assert.ok(sbDs.some((d) => d.edge === edgeBetween(sbEng.grid, 1, 4) && d.value === WALL));
+
+  // Mismatch + NonBoxy: once L3 {0,1,3} is closed, remaining 6-cell pocket {2,4,5,6,7,8} cannot split (minAvail=4, 2*4>6)
+  const mm2Puz: Puzzle = {
+    width: 3,
+    height: 3,
+    walls: [
+      { a: 1, b: 2 },
+      { a: 1, b: 4 },
+      { a: 3, b: 4 },
+      { a: 3, b: 6 },
+    ],
+    clues: [{ type: 'mismatch' }, { type: 'nonBoxy' }],
+  };
+  const { propTechs: mm2Techs } = collectDirect(mm2Puz, (st, g) => {
+    st.setEdge(edgeBetween(g, 0, 1), JOIN);
+    st.setEdge(edgeBetween(g, 0, 3), JOIN);
+  });
+  assert.ok(mm2Techs.has('mismatch-count'), `Expected mismatch-count for Mismatch+NonBoxy, got ${[...mm2Techs]}`);
+
+  // MatchRule: closed 6-cell hexomino component narrows the other 6-cell component to that exact shape.
+  const matchPuz: Puzzle = {
+    width: 4,
+    height: 3,
+    walls: [
+      { a: 1, b: 2 },
+      { a: 5, b: 6 },
+      { a: 9, b: 10 },
+    ],
+    clues: [{ type: 'match' }],
+  };
+  const matchEng = createEngine(matchPuz);
+  const matchSt = initialState(matchEng, { propagate: false });
+  assert.ok(matchSt);
+  const mg = matchEng.grid;
+  for (const [a, b] of [[0, 1], [0, 4], [4, 5], [4, 8], [8, 9]] as const) {
+    matchSt.setEdge(edgeBetween(mg, a, b), JOIN);
+  }
+  assert.equal(propagate(matchEng, matchSt), true);
+  assert.equal(matchSt.comp(2).shapes?.size, 1);
+
+  // CompassRule upper bound & non-tight compass-reach bridge:
+  // 4x2 grid, compass at cell 0 needing right=2 (down=-1): cell 0 has exit (0,4) -> dead end {4},
+  // and bottleneck (0,1) -> {1,2,3} (size 3 rightward). Not tight (3 > 2), yet (0,1) is required!
+  const cpPuz: Puzzle = {
+    width: 4,
+    height: 2,
+    holes: [5, 6, 7],
+    clues: [{ type: 'compass', cell: 0, up: 0, right: 2, down: -1, left: 0 }],
+  };
+  const { ds: cpDs, propTechs: cpTechs } = collectDirect(cpPuz);
+  assert.ok(cpTechs.has('compass-reach'), `Expected compass-reach on non-tight bridge, got ${[...cpTechs]}`);
+  const cpEng = createEngine(cpPuz);
+  assert.ok(cpDs.some((d) => d.edge === edgeBetween(cpEng.grid, 0, 1) && d.value === JOIN && d.technique === 'compass-reach'));
+});

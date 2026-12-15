@@ -69,10 +69,13 @@ export const SKILL_WEIGHT: Record<string, number> = {
   loopy: 0.20,
   compass: 0.22,
   watchtower: 0.22,
+  'pocket-indivisible': 0.24,
   'pocket-count': 0.25,
   // Tier 2: Local structural / parity / domain skills
   'forced-exit': 0.35,
   'merge-conflict': 0.38,
+  'pocket-exit': 0.42,
+  'shape-bank-geom': 0.42,
   'mingle-merge': 0.45,
   'mismatch-count': 0.48,
   'fence-comp': 0.48,
@@ -90,6 +93,7 @@ export const SKILL_WEIGHT: Record<string, number> = {
   // Tier 3: Global placement / reachability / ownership / lookahead skills
   'shape-place': 0.85,
   'reach-exact': 0.90,
+  'reach-bridge': 0.95,
   'two-region-boundary': 1.05,
   'compass-reach': 1.10,
   'rose-bridge': 1.15,
@@ -336,6 +340,8 @@ export const TECHNIQUE_LABELS: Record<string, string> = {
   'marker-wall': '마커가 있는 자리는 경계선입니다',
   'same-symbol': '같은 기호끼리는 한 구역이 될 수 없습니다',
   'one-symbol': '구역마다 기호는 하나뿐이므로 두 기호 사이는 경계선입니다',
+  'pocket-indivisible': '주머니 넓이로는 두 구역 이상으로 나눌 수 없으므로 전체가 한 구역입니다',
+  'pocket-exit': '유일한 출구의 주머니 크기가 최소 넓이 이하이므로 내부는 한 구역으로 합쳐집니다',
   'pocket-count': '경계선을 그으면 잘리는 칸 수로는 구역을 채울 수 없습니다',
   'boxy-fill': '직사각형 구역이므로 모서리 안쪽 칸은 모두 같은 구역입니다',
   'boxy-unique-owner': '이 칸을 덮을 수 있는 직사각형 주인이 하나뿐입니다',
@@ -344,6 +350,7 @@ export const TECHNIQUE_LABELS: Record<string, string> = {
   'compass-reach': '나침반 방향의 남은 칸 수를 채우려면 이 변을 지나야 합니다',
   'fence-comp': '울타리 회전을 확인하면 이 변이 정해집니다',
   'fence-deadend': '삼면 막힌 울타리는 좁은 막다른 길이라 서로 이어질 수 없습니다',
+  'shape-bank-geom': '도형 창고의 공통 크기·형태 제한에 따라 이 변이 경계선으로 정해집니다',
   'mismatch-count': '작은 모양이 모두 쓰였으므로 이 구역은 더 나눌 수 없습니다',
   'mingle-merge': '같은 모양이 맞닿을 수 없으므로 두 구역을 합쳐야 합니다',
   bricky: '한 꼭짓점에 경계선 넷이 모일 수 없으니 남은 변은 이어집니다',
@@ -368,6 +375,7 @@ export const TECHNIQUE_LABELS: Record<string, string> = {
   'merge-conflict': '양쪽을 합치면 규칙에 어긋나므로 경계선입니다',
   'forced-exit': '이 구역이 더 커질 수 있는 길이 이 한 곳뿐입니다',
   'reach-exact': '필요한 넓이를 채우려면 닿을 수 있는 칸을 전부 써야 합니다',
+  'reach-bridge': '이 변을 막으면 필요한 넓이만큼 도달할 수 없으므로 반드시 이어집니다',
   'shape-place': '허용된 형태를 놓아 보면 여기는 정해져 있습니다',
   lookahead: '반대로 놓으면 바로 규칙에 어긋납니다',
   bifurcation: '반대로 가정하면 모순이 납니다',
@@ -505,8 +513,10 @@ function breaksAtOnce(
   for (let i = 0; i < rules.length; i++) {
     const r = rules[i];
     if (r === coreRule) {
-      // CoreRule.pockets() only checks `edge === WALL` (except MatchRule exact-size narrowing).
-      if (v === JOIN && ctx.coreDeps) coreRule.skipPocketsOnce = true;
+      // CoreRule.pockets() only depends on WALL edges and component .lo bounds.
+      if (v === JOIN && ctx.coreDeps && state.compById[origIdA]!.lo === state.compById[origIdB]!.lo) {
+        coreRule.skipPocketsOnce = true;
+      }
       // BoxyRule.mergeConflict inspects WALL edges inside joint bounding boxes, so only
       // skip full CoreRule scan under Boxy on JOIN (WALL could affect an enclosing bbox).
       if (ctx.coreDeps && next.version === vAfterEdge && (!ctx.hasBoxy || v === JOIN)) {

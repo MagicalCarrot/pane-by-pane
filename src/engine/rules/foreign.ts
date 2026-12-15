@@ -581,8 +581,24 @@ export class CompassRule implements Rule {
       const needV = needUp + needDown;
       const needH = needLeft + needRight;
       const minTotal = compCells.length + (needV > needH ? needV : needH);
-      if (minTotal > comp.lo) {
-        if (!state.narrow(comp, minTotal, comp.hi)) return false;
+      let maxTotal = comp.hi;
+      if (c.up >= 0 && c.down >= 0 && c.left >= 0 && c.right >= 0) {
+        maxTotal = Math.min(maxTotal, 1 + c.up + c.down + c.left + c.right);
+      }
+      if (c.up === 0 && c.down === 0 && c.left >= 0 && c.right >= 0) {
+        maxTotal = Math.min(maxTotal, 1 + c.left + c.right);
+      }
+      if (c.left === 0 && c.right === 0 && c.up >= 0 && c.down >= 0) {
+        maxTotal = Math.min(maxTotal, 1 + c.up + c.down);
+      }
+      if (c.up >= 0 && c.down >= 0) {
+        maxTotal = Math.min(maxTotal, w + c.up + c.down);
+      }
+      if (c.left >= 0 && c.right >= 0) {
+        maxTotal = Math.min(maxTotal, g.h + c.left + c.right);
+      }
+      if (minTotal > comp.lo || maxTotal < comp.hi) {
+        if (!state.narrow(comp, Math.max(comp.lo, minTotal), maxTotal)) return false;
         comp = compById[comp.id]!;
       }
 
@@ -627,10 +643,8 @@ export class CompassRule implements Rule {
         const tightDown = needDown > 0 && fullReach.rDown === needDown;
         const tightLeft = needLeft > 0 && fullReach.rLeft === needLeft;
         const tightRight = needRight > 0 && fullReach.rRight === needRight;
-        if (tightUp || tightDown || tightLeft || tightRight) {
-          // Any direct open neighbour component containing a cell in a tight direction must join,
-          // and any open edge whose removal breaks reachability must join.
-          const open = state.openEdges(comp);
+        const open = state.openEdges(comp);
+        if (tightUp || tightDown || tightLeft || tightRight || open.length <= 10) {
           for (let oi = 0; oi < open.length; oi++) {
             const e = open[oi];
             const a = g.edgeA[e];
@@ -638,16 +652,18 @@ export class CompassRule implements Rule {
             const oc = compById[compOf[nbCell]]!;
             if (this.hasMergeConflict(state, comp, oc) || this.exceedsWith(c, curUp, curDown, curLeft, curRight, oc, w)) continue;
             let mustJoin = false;
-            for (let j = 0; j < oc.cells.length; j++) {
-              const cell = oc.cells[j];
-              const px = cell % w;
-              const py = (cell - px) / w;
-              if ((tightUp && py < cy) || (tightDown && py > cy) || (tightLeft && px < cx) || (tightRight && px > cx)) {
-                mustJoin = true;
-                break;
+            if (tightUp || tightDown || tightLeft || tightRight) {
+              for (let j = 0; j < oc.cells.length; j++) {
+                const cell = oc.cells[j];
+                const px = cell % w;
+                const py = (cell - px) / w;
+                if ((tightUp && py < cy) || (tightDown && py > cy) || (tightLeft && px < cx) || (tightRight && px > cx)) {
+                  mustJoin = true;
+                  break;
+                }
               }
             }
-            if (!mustJoin && open.length <= 12) {
+            if (!mustJoin && open.length <= 10) {
               const rWithout = this.reachableDirs(
                 state, comp, c, curUp, curDown, curLeft, curRight, e,
                 true, needUp, needDown, needLeft, needRight,

@@ -40,8 +40,8 @@ export function buildRules(puzzle: Puzzle, grid: Grid): Rule[] {
   const po = ofType(puzzle.clues, 'polyomino');
   if (po.length) rules.push(new PolyominoRule(po));
   const ge = ofType(puzzle.clues, 'gemini');
-  if (ge.length) rules.push(new PairShapeRule('gemini', ge, grid));
   const de = ofType(puzzle.clues, 'delta');
+  if (ge.length) rules.push(new PairShapeRule('gemini', ge, grid, de));
   if (de.length) rules.push(new PairShapeRule('delta', de, grid));
   const ro = ofType(puzzle.clues, 'rose');
   if (ro.length > 1) throw new Error('only one rose clue per puzzle');
@@ -74,7 +74,7 @@ export function buildRules(puzzle: Puzzle, grid: Grid): Rule[] {
   if (ineq.length) rules.push(new InequalityRule(ineq, grid));
   if (hasMingle) rules.push(new MingleRule());
   if (match) rules.push(new MatchRule());
-  const mismatchRule = mismatch ? new MismatchRule(boxy) : null;
+  const mismatchRule = mismatch ? new MismatchRule(boxy, nonBoxy) : null;
   if (mismatchRule) rules.push(mismatchRule);
   const fences = ofType(puzzle.clues, 'fenceShape');
   const fenceRule = fences.length ? new FenceShapeRule(fences) : null;
