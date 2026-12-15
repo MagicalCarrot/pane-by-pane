@@ -39,7 +39,11 @@ test('TECHNIQUE_TO_LESSON covers all techniques and targets valid guide lessons'
   }
 });
 
-test('buildWalkthrough produces sound, complete, explained step-by-step traces on diverse official puzzles', () => {
+test('buildWalkthrough produces sound, complete, explained step-by-step traces on diverse official puzzles', (t) => {
+  if (!fs.existsSync(path.resolve('public/presets/betaller.json'))) {
+    t.skip('public/presets/betaller.json is gitignored and pulled during CI build');
+    return;
+  }
   const raw = fs.readFileSync(path.resolve('public/presets/betaller.json'), 'utf8');
   const pack = parsePresetPack(JSON.parse(raw), 'betaller', { verifySolutions: false });
   const levels = pack.levels;
@@ -208,7 +212,11 @@ test('HTML and main web app wire walkthrough button, chatbox panel, and controll
   assert.match(uiSrc, /explainContradictionChain/);
 });
 
-test('contradiction chains for lookahead/bifurcation record full chain steps without vague wording', () => {
+test('contradiction chains for lookahead/bifurcation record full chain steps without vague wording', (t) => {
+  if (!fs.existsSync(path.resolve('public/presets/betaller.json'))) {
+    t.skip('public/presets/betaller.json is gitignored and pulled during CI build');
+    return;
+  }
   // Craft a puzzle needing lookahead/bifurcation or search official levels with lookahead/bifurcation.
   const raw = fs.readFileSync(path.resolve('public/presets/betaller.json'), 'utf8');
   const pack = parsePresetPack(JSON.parse(raw), 'betaller', { verifySolutions: false });
