@@ -2,6 +2,7 @@ import { JOIN as ENGINE_JOIN, WALL as ENGINE_WALL } from '../engine/state.ts';
 import type { Puzzle } from '../engine/types.ts';
 import {
   buildWalkthrough,
+  explainContradictionChain,
   explainWalkthroughStep,
   type WalkthroughResult,
 } from '../engine/walkthrough.ts';
@@ -130,6 +131,7 @@ export function createWalkthroughController(opts: WalkthroughUiOptions): Walkthr
   let stepIndex = 0;
   let maxReachedIndex = 0;
   let phase: Phase = 'explain';
+  let activeChain: { stepIdx: number; frame: number } | null = null;
   let active = false;
 
   const isCompletedAll = (): boolean =>
@@ -167,14 +169,119 @@ export function createWalkthroughController(opts: WalkthroughUiOptions): Walkthr
     }
 
     const cur = steps[stepIndex];
+    if (activeChain) {
+      const chainStep = steps[activeChain.stepIdx];
+      const chain = chainStep?.contradictionChain;
+      if (!chain) {
+        activeChain = null;
+      } else {
+        const totalFrames = chain.steps.length + 2;
+        const frame = Math.max(0, Math.min(totalFrames - 1, activeChain.frame));
+        activeChain.frame = frame;
+        const assumeRole = chain.assumption.value === ENGINE_WALL ? 'assume-wall' : 'assume-join';
+        const chainExp = explainContradictionChain(chain, activePuzzle, g, lang);
+
+        let boardEdges: Uint8Array;
+        let overlay: Board['walkthrough'];
+        let frameBadge: string;
+        let frameDesc: string;
+
+        if (frame === 0) {
+          boardEdges = chain.afterAssumptionEdges;
+          overlay = {
+            focusCells: [g.edgeA[chain.assumption.edge], g.edgeB[chain.assumption.edge]],
+            focusEdges: [{ edge: chain.assumption.edge, role: assumeRole }],
+            focusVertices: [],
+            applied: false,
+          };
+          frameBadge = M.wtChainAssume;
+          frameDesc = chainExp.assumptionText;
+        } else if (frame <= chain.steps.length) {
+          const sub = chain.steps[frame - 1];
+          boardEdges = sub.afterEdges;
+          overlay = {
+            focusCells: sub.focusCells,
+            focusEdges: sub.focusEdges,
+            focusVertices: sub.focusVertices,
+            applied: true,
+          };
+          frameBadge = `#${frame}`;
+          frameDesc = chainExp.subSteps[frame - 1]?.detail ?? sub.technique;
+        } else {
+          boardEdges = chain.finalEdges;
+          const ceEdges = chain.conflictEdges.filter((fe) => fe.edge !== chain.assumption.edge);
+          ceEdges.unshift({ edge: chain.assumption.edge, role: assumeRole });
+          overlay = {
+            focusCells: [g.edgeA[chain.assumption.edge], g.edgeB[chain.assumption.edge]],
+            focusEdges: ceEdges,
+            focusVertices: chain.conflictVertices,
+            conflictCells: chain.conflictCells,
+            applied: true,
+          };
+          frameBadge = M.wtChainConflict;
+          frameDesc = `${chainExp.conflictText}. ${chainExp.conclusionText}`;
+        }
+
+        opts.board.reveal = playerStateFromEdges(activePuzzle, boardEdges);
+        opts.board.walkthrough = overlay;
+        opts.board.requestDraw();
+
+        opts.progressEl.textContent = `${frame + 1} / ${totalFrames}`;
+        opts.firstBtn.disabled = frame === 0;
+        opts.prevBtn.disabled = frame === 0;
+        opts.nextBtn.disabled = frame === totalFrames - 1;
+        opts.lastBtn.disabled = frame === totalFrames - 1;
+
+        const bar = el('div', 'wt-chain-bar');
+        const barTop = el('div', 'wt-chain-bar-top');
+        const barTitle = el('strong', '', `${M.wtChainTitle} · #${activeChain.stepIdx + 1}`);
+        const exitBtn = el('button', 'wt-close-btn', M.wtChainExit);
+        exitBtn.type = 'button';
+        exitBtn.addEventListener('click', () => {
+          activeChain = null;
+          render();
+        });
+        barTop.append(barTitle, exitBtn);
+
+        const barBody = el('p', 'wt-chain-bar-desc');
+        barBody.append(el('span', 'wt-badge is-search', frameBadge), document.createTextNode(' ' + frameDesc));
+        bar.append(barTop, barBody);
+
+        const list = el('ol', 'wt-chain-list');
+        const pushItem = (txt: string, cls: string, targetFrame: number) => {
+          const li = el('li', `wt-chain-item${frame === targetFrame ? ' is-current' : ''}${cls ? ' ' + cls : ''}`, txt);
+          li.addEventListener('click', () => {
+            if (!activeChain) return;
+            activeChain.frame = targetFrame;
+            render();
+          });
+          list.append(li);
+        };
+        pushItem(chainExp.assumptionText, 'is-assume', 0);
+        chainExp.subSteps.forEach((ss, idx) => pushItem(ss.detail, '', idx + 1));
+        pushItem(chainExp.conflictText, 'is-conflict', totalFrames - 1);
+
+        opts.chatEl.replaceChildren(bar, list);
+        const curItem = list.querySelector<HTMLElement>('.is-current');
+        if (curItem && typeof curItem.scrollIntoView === 'function') {
+          curItem.scrollIntoView({ block: 'nearest' });
+        }
+        return;
+      }
+    }
+
     const edges = phase === 'explain' ? cur.beforeEdges : cur.afterEdges;
     opts.board.reveal = playerStateFromEdges(activePuzzle, edges);
-    opts.board.walkthrough = {
-      focusCells: cur.focusCells,
-      focusEdges: cur.focusEdges,
-      focusVertices: cur.focusVertices,
-      applied: phase === 'applied',
-    };
+    // After clicking Next to apply a deduction, hide deduction markings and show only the board.
+    opts.board.walkthrough =
+      phase === 'explain'
+        ? {
+            focusCells: cur.focusCells,
+            focusEdges: cur.focusEdges,
+            focusVertices: cur.focusVertices,
+            applied: false,
+          }
+        : null;
     opts.board.requestDraw();
 
     opts.progressEl.textContent = `${stepIndex + 1} / ${steps.length}`;
@@ -211,19 +318,45 @@ export function createWalkthroughController(opts: WalkthroughUiOptions): Walkthr
         s.technique === 'complete-search' && !isDone ? M.wtSearchBadge : statusText,
       );
       head.append(num, title, badge);
+      card.append(head);
 
-      const body = el('p', 'wt-bubble-text', info.summary);
+      if (info.chainExplanation) {
+        const ce = info.chainExplanation;
+        const list = el('ol', 'wt-chain-list');
+        list.append(el('li', 'wt-chain-item is-assume', ce.assumptionText));
+        for (const ss of ce.subSteps) list.append(el('li', 'wt-chain-item', ss.detail));
+        list.append(el('li', 'wt-chain-item is-conflict', ce.conflictText));
+        const concl = el('p', 'wt-chain-conclusion', ce.conclusionText);
+        card.append(list, concl);
+      } else {
+        card.append(el('p', 'wt-bubble-text', info.summary));
+      }
+
       const foot = el('div', 'wt-bubble-foot');
       const actionChip = el('span', 'wt-action-chip', info.actionLabel);
+      const actions = el('div', 'wt-foot-actions');
+      if (s.contradictionChain) {
+        const chainBtn = el('button', 'wt-chain-btn', M.wtChainOpen);
+        chainBtn.type = 'button';
+        chainBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          stepIndex = i;
+          maxReachedIndex = Math.max(maxReachedIndex, i);
+          activeChain = { stepIdx: i, frame: 0 };
+          render();
+        });
+        actions.append(chainBtn);
+      }
       const guideBtn = el('button', 'wt-guide-link', M.wtGuide);
       guideBtn.type = 'button';
       guideBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         opts.onOpenGuide(info.lessonId as LessonId);
       });
-      foot.append(actionChip, guideBtn);
+      actions.append(guideBtn);
+      foot.append(actionChip, actions);
 
-      card.append(head, body, foot);
+      card.append(foot);
       card.addEventListener('click', () => {
         if (isCurrent) {
           phase = phase === 'applied' ? 'explain' : 'applied';
@@ -259,6 +392,18 @@ export function createWalkthroughController(opts: WalkthroughUiOptions): Walkthr
 
   const next = (): void => {
     if (!result || result.steps.length === 0) return;
+    if (activeChain) {
+      const chain = result.steps[activeChain.stepIdx]?.contradictionChain;
+      if (!chain) {
+        activeChain = null;
+      } else if (activeChain.frame < chain.steps.length + 1) {
+        activeChain.frame++;
+      } else {
+        return;
+      }
+      render();
+      return;
+    }
     if (phase === 'explain') {
       phase = 'applied';
     } else if (stepIndex < result.steps.length - 1) {
@@ -273,6 +418,13 @@ export function createWalkthroughController(opts: WalkthroughUiOptions): Walkthr
 
   const prev = (): void => {
     if (!result || result.steps.length === 0) return;
+    if (activeChain) {
+      if (activeChain.frame > 0) {
+        activeChain.frame--;
+        render();
+      }
+      return;
+    }
     if (phase === 'applied') {
       phase = 'explain';
     } else if (stepIndex > 0) {
@@ -286,6 +438,11 @@ export function createWalkthroughController(opts: WalkthroughUiOptions): Walkthr
 
   const goFirst = (): void => {
     if (!result || result.steps.length === 0) return;
+    if (activeChain) {
+      activeChain.frame = 0;
+      render();
+      return;
+    }
     stepIndex = 0;
     phase = 'explain';
     render();
@@ -293,6 +450,12 @@ export function createWalkthroughController(opts: WalkthroughUiOptions): Walkthr
 
   const goLast = (): void => {
     if (!result || result.steps.length === 0) return;
+    if (activeChain) {
+      const chain = result.steps[activeChain.stepIdx]?.contradictionChain;
+      if (chain) activeChain.frame = chain.steps.length + 1;
+      render();
+      return;
+    }
     stepIndex = result.steps.length - 1;
     maxReachedIndex = result.steps.length - 1;
     phase = 'applied';
@@ -304,6 +467,7 @@ export function createWalkthroughController(opts: WalkthroughUiOptions): Walkthr
     active = false;
     activePuzzle = null;
     result = null;
+    activeChain = null;
     opts.panel.hidden = true;
     opts.board.walkthrough = null;
     opts.board.reveal = null;
@@ -325,6 +489,7 @@ export function createWalkthroughController(opts: WalkthroughUiOptions): Walkthr
       stepIndex = 0;
       maxReachedIndex = 0;
       phase = 'explain';
+      activeChain = null;
       active = true;
       opts.panel.hidden = false;
       render();
@@ -349,7 +514,12 @@ export function createWalkthroughController(opts: WalkthroughUiOptions): Walkthr
       }
       if (e.key === 'Escape') {
         e.preventDefault();
-        close();
+        if (activeChain) {
+          activeChain = null;
+          render();
+        } else {
+          close();
+        }
         return true;
       }
       return false;

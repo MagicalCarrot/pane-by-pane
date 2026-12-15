@@ -11,7 +11,7 @@ test('beginner strategies are available in all three UI languages and in the sam
     assert.deepEqual(guide.tips.map((tip) => tip.id), ids);
     for (const tip of guide.tips) {
       for (const key of ['title', 'idea', 'premise', 'deduction', 'warning', 'example'] as const) {
-        assert.ok(tip[key].trim().length > 10, 'missing ' + lang + ' ' + tip.id + '.' + key);
+        assert.ok(tip[key].trim().length >= (key === 'title' ? 4 : 11), 'missing ' + lang + ' ' + tip.id + '.' + key);
       }
     }
   }

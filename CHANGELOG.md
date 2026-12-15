@@ -20,6 +20,11 @@
   - Added canvas highlights in `Board.draw()` (`WalkthroughOverlay`) showing focused cells/components, supporting amber context borders/clue edges, target crimson borders, emerald join dashes + perpendicular bridges, and target vertex rings.
   - Added the Sudoku.coach-style interactive chatbox panel (`#walkthrough-panel`) with two-beat **Explain → Apply → Next** cycling, `Prev`/`|<`/`>|`/`Back to Board` navigation, clickable chat step history, keyboard shortcuts (`ArrowRight`/`Space`/`ArrowLeft`/`Escape`), and **"Open in Guide →"** links jumping directly to the matching lesson.
   - Added unit tests for technique-to-lesson coverage, step transition soundness across 21 official rule sets, stained-glass edge rendering (`playerStateFromEdges`), and HTML/UI wiring in `tests/walkthrough.test.ts`.
+- **Walkthrough UX & Solving Guide Refinements (`src/engine/walkthrough.ts`, `src/web/walkthroughUi.ts`, `src/web/board.ts`, `src/web/tipCatalog.ts`, `src/web/tipScenes.ts`, `src/web/tipGallery.ts`)**:
+  - Updated walkthrough apply phase (`phase === 'applied'`) to clear deduction overlays (`board.walkthrough = null`) so players see the clean board after each step.
+  - Added full causal `ContradictionChain` tracing (`traceContradictionChain`, `explainContradictionChain`) and an interactive **Visualize Chain** (`wt-chain-btn`) frame stepper in `walkthroughUi.ts` highlighting hypothetical purple assumptions, intermediate deduced steps, and red rule conflicts in `Board.draw()`.
+  - Batched consecutive same-skill simple deductions (`SIMPLE_BATCH_TECHNIQUES`) into single walkthrough steps instead of splitting repeated trivial moves.
+  - Deduplicated the Solving Guide down to **43 unique lessons** (removing 8 overlapping entries including `combinedArea`, `pocketMerge`, `sizeChain`, `brickyCorner`, `voidCheck`, `loopyPending`, `loopyNoCross`, `rangeBounds`), stripped `01 ·`..`05 ·` title prefixes, and replaced all placeholder characters with authentic game clue canvas icons (`roseSymbolIcon`, `compassIcon`, `fenceDiamondIcon`, `palisadeIcon`, `inequalityBadgeIcon`, `differenceBadgeIcon`, `watchtowerBadgeIcon`, `edgeBadgeIcon`, `shapeIcon`).
 
 ## v1.2.0 (since commit `f858172`)
 

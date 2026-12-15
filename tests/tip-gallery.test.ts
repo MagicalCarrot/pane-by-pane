@@ -9,14 +9,17 @@ import type { Puzzle } from '../src/engine/types.ts';
 
 test('all three languages contain all unique rule-grouped techniques with valid related links', () => {
   const expectedTotal = GUIDE.en.tips.length + EXTRA_TIPS.length;
-  assert.equal(EXTRA_TIPS.length, 46);
-  assert.equal(expectedTotal, 51);
+  assert.equal(EXTRA_TIPS.length, 38);
+  assert.equal(expectedTotal, 43);
   for (const lang of ['zh', 'en', 'ko'] as const) {
     const lessons = allLessons(lang);
     const idSet = new Set(lessons.map((x) => x.id));
     assert.equal(lessons.length, expectedTotal);
     assert.equal(idSet.size, expectedTotal);
     assert.deepEqual(lessons.map((x) => x.id), allLessons('zh').map((x) => x.id));
+    for (const lesson of lessons) {
+      assert.doesNotMatch(lesson.copy.title, /^\d+\s*[·.]/, `Unexpected numbered prefix in ${lang}/${lesson.id}`);
+    }
     for (const rg of RULE_GROUP_ORDER) {
       assert.ok(RULE_GROUPS[lang][rg].trim().length > 0, `missing ruleGroup label ${lang}/${rg}`);
       assert.ok(lessons.some((l) => l.ruleGroup === rg), `ruleGroup ${rg} has no lessons`);
@@ -49,6 +52,21 @@ test('each lesson has three geometrically valid illustrated stages, including bo
   assert.deepEqual(SCENES.brickyThree[2].open, ['1,0,R']);
   assert.equal(SCENES.diagonal[2].invalid, true);
   assert.equal(SCENES.areaRemainder[2].invalid, true);
+  for (const [id, stages] of Object.entries(SCENES)) {
+    for (const s of stages) {
+      for (const row of s.grid) {
+        assert.doesNotMatch(row, /[◇×○△|=≠><]/, `Placeholder character left in ${id}: ${row}`);
+      }
+    }
+  }
+  assert.ok(SCENES.fenceRotate[0].cellClues?.length);
+  assert.ok(SCENES.compassCount[0].cellClues?.length);
+  assert.ok(SCENES.roseSeparate[0].cellClues?.length);
+  assert.ok(SCENES.geminiDeltaChain[0].edgeClues?.length);
+  assert.ok(SCENES.ineqNoCycle[1].edgeClues?.length);
+  assert.ok(SCENES.diffParityBounds[0].edgeClues?.length);
+  assert.ok(SCENES.towerExtreme[0].vertexClues?.length);
+  assert.ok(SCENES.towerMid[0].vertexClues?.length);
 });
 
 test('current-level filtering matches only rules actually in this puzzle', () => {
@@ -64,7 +82,7 @@ test('current-level filtering matches only rules actually in this puzzle', () =>
   }
   assert.ok(!subset.includes('brickyThree'));
   assert.ok(!levelTipIds({ width: 3, height: 3, clues: [{ type: 'loopy' }] }).includes('parityFence'));
-  assert.ok(!levelTipIds({ width: 3, height: 3, clues: [{ type: 'loopy' }] }).includes('loopyNoCross'));
+  assert.ok(!levelTipIds({ width: 3, height: 3, clues: [{ type: 'loopy' }] }).includes('brickyThree'));
   assert.ok(!levelTipIds({ width: 3, height: 3, clues: [{ type: 'areaNumber', cell: 0, value: 3 }] }).includes('areaRemainder'));
 });
 
@@ -72,7 +90,7 @@ test('important deductions are explicitly conditional, not a promise of unique s
   const zh = allLessons('zh');
   const byId = new Map(zh.map((x) => [x.id, x.copy]));
   assert.match(byId.get('areaRemainder')!.warning, /全盘统一的固定面积/);
-  assert.match(byId.get('brickyCorner')!.warning, /并不总违反砖纹/);
+  assert.match(byId.get('brickyThree')!.warning, /并不违反砖纹/);
   assert.match(byId.get('roseSeparate')!.warning, /不同符号/);
   assert.match(byId.get('compassCount')!.warning, /重复计数/);
   assert.match(byId.get('fenceRotate')!.warning, /定向围栏/);

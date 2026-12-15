@@ -1,4 +1,15 @@
 import type { Puzzle, RuleKind } from '../engine/types.ts';
+import {
+  compassIcon,
+  differenceBadgeIcon,
+  edgeBadgeIcon,
+  fenceDiamondIcon,
+  inequalityBadgeIcon,
+  palisadeIcon,
+  roseSymbolIcon,
+  shapeIcon,
+  watchtowerBadgeIcon,
+} from './board.ts';
 import type { Lang } from './i18n.ts';
 import { GUIDE } from './beginnerTips.ts';
 import {
@@ -11,7 +22,7 @@ import {
   type TipCopy,
   type TipGroup,
 } from './tipCatalog.ts';
-import { SCENES, type LessonId, type Scene } from './tipScenes.ts';
+import { SCENES, type LessonId, type Scene, type SceneCellClue } from './tipScenes.ts';
 
 export type Lesson = {
   id: LessonId;
@@ -48,7 +59,6 @@ function relevant(tip: Lesson, puzzle: Puzzle): boolean {
   const kinds = new Set<RuleKind>(puzzle.clues.map((c) => c.type));
   if (tip.id === 'parityFence') return kinds.has('loopy') && kinds.has('fenceShape');
   if (tip.id === 'brickySizeSep') return kinds.has('bricky') && kinds.has('sizeSeparation');
-  if (tip.id === 'loopyNoCross') return kinds.has('loopy') && (kinds.has('bricky') || puzzle.clues.some((c) => c.type === 'rose' && c.symbolCount === 2));
   // Only a global exact-area clue makes the division argument unconditional.
   if (tip.id === 'areaRemainder') return puzzle.clues.some((c) => c.type === 'range' && c.min !== undefined && c.min === c.max);
   return tip.rules.some((rule) => kinds.has(rule));
@@ -71,6 +81,21 @@ function section(title: string, content: string, cls: string, language: Lang): H
   return p;
 }
 
+function buildCellClueNode(clue: SceneCellClue): HTMLElement {
+  switch (clue.type) {
+    case 'fenceShape':
+      return fenceDiamondIcon(clue.sides, 28);
+    case 'palisade':
+      return palisadeIcon(clue.sides, 26);
+    case 'compass':
+      return compassIcon(clue.up, clue.right, clue.down, clue.left, 30);
+    case 'rose':
+      return roseSymbolIcon(clue.symbol, 22);
+    case 'polyomino':
+      return shapeIcon(clue.shape, 7, '#191512', { maxHeight: 22 });
+  }
+}
+
 function figure(scene: Scene, accessibleLabel: string, id: LessonId): HTMLElement {
   const fig = elt('figure', 'tip-example');
   fig.setAttribute('aria-label', accessibleLabel);
@@ -81,9 +106,18 @@ function figure(scene: Scene, accessibleLabel: string, id: LessonId): HTMLElemen
   board.setAttribute('role', 'img');
   board.setAttribute('aria-label', accessibleLabel);
   const walls = new Set(scene.walls ?? []), opens = new Set(scene.open ?? []), focus = new Set(scene.focus ?? []);
+  const clueByCell = new Map<string, SceneCellClue>();
+  for (const cc of scene.cellClues ?? []) clueByCell.set(`${cc.r},${cc.c}`, cc);
+
   for (let row = 0; row < height; row++) for (let col = 0; col < width; col++) {
     const char = rows[row][col], cell = elt('span', 'tip-cell');
-    cell.textContent = char === '.' ? '' : char === '#' ? '×' : char;
+    const cc = clueByCell.get(`${row},${col}`);
+    if (cc) {
+      cell.classList.add('tip-cell-clue');
+      cell.append(buildCellClueNode(cc));
+    } else {
+      cell.textContent = char === '.' || char === '#' ? '' : char;
+    }
     if (char === '.' || char === '#') cell.classList.add('tip-cell-blank');
     else if (/[01ABCD]/.test(char) && char.length === 1) cell.classList.add('tip-cell-' + char);
     else cell.classList.add('tip-cell-symbol');
@@ -103,13 +137,42 @@ function figure(scene: Scene, accessibleLabel: string, id: LessonId): HTMLElemen
     if (opens.has(row + ',' + col + ',D')) cell.classList.add('tip-open-bottom');
     board.append(cell);
   }
-  if (scene.vertex) {
+  for (const ec of scene.edgeClues ?? []) {
+    const match = /^(\d+),(\d+),([RD])$/.exec(ec.edge);
+    if (!match) continue;
+    const r = Number(match[1]), c = Number(match[2]), side = match[3];
+    const badge = elt('span', 'tip-edge-clue');
+    badge.style.left = `${((c + (side === 'R' ? 1 : 0.5)) / width) * 100}%`;
+    badge.style.top = `${((r + (side === 'D' ? 1 : 0.5)) / height) * 100}%`;
+    switch (ec.type) {
+      case 'gemini':
+      case 'delta':
+        badge.append(edgeBadgeIcon(ec.type, 16));
+        break;
+      case 'inequality':
+        badge.append(inequalityBadgeIcon(ec.dir, 17));
+        break;
+      case 'difference':
+        badge.append(differenceBadgeIcon(ec.value, 18));
+        break;
+    }
+    board.append(badge);
+  }
+  for (const vc of scene.vertexClues ?? []) {
+    const vEl = elt('span', 'tip-vertex-clue tip-vertex-canvas-wrap');
+    vEl.style.left = `${(vc.c / width) * 100}%`;
+    vEl.style.top = `${(vc.r / height) * 100}%`;
+    vEl.setAttribute('aria-label', String(vc.count));
+    vEl.append(watchtowerBadgeIcon(vc.count, 22));
+    board.append(vEl);
+  }
+  if (scene.vertex && !(scene.vertexClues?.length)) {
     const vEl = elt('span', 'tip-vertex-clue');
     const count = Number(scene.vertex);
     if (count >= 1 && count <= 4) {
-      vEl.classList.add('tip-vertex-dots', `tip-dots-${count}`);
+      vEl.classList.add('tip-vertex-canvas-wrap');
       vEl.setAttribute('aria-label', scene.vertex);
-      for (let i = 0; i < count; i++) vEl.append(elt('i', 'tip-dot'));
+      vEl.append(watchtowerBadgeIcon(count, 22));
     } else {
       vEl.textContent = scene.vertex;
     }

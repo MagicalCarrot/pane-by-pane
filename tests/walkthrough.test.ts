@@ -8,7 +8,9 @@ import { JOIN as ENGINE_JOIN, UNKNOWN, WALL as ENGINE_WALL } from '../src/engine
 import { RULE_KINDS, type Puzzle, type RuleKind } from '../src/engine/types.ts';
 import {
   buildWalkthrough,
+  explainContradictionChain,
   explainWalkthroughStep,
+  SIMPLE_BATCH_TECHNIQUES,
   TECHNIQUE_TO_LESSON,
 } from '../src/engine/walkthrough.ts';
 import { HUES, NONE as PLAYER_NONE, WALL as PLAYER_WALL } from '../src/web/model.ts';
@@ -101,10 +103,18 @@ test('buildWalkthrough produces sound, complete, explained step-by-step traces o
     for (let i = 0; i < res.steps.length; i++) {
       const s = res.steps[i];
       if (i + 1 < res.steps.length) {
+        const nextStep = res.steps[i + 1];
         assert.ok(
-          arraysEqual(s.afterEdges, res.steps[i + 1].beforeEdges),
+          arraysEqual(s.afterEdges, nextStep.beforeEdges),
           `${lv.id}: step ${i} afterEdges must equal step ${i + 1} beforeEdges`,
         );
+        if (SIMPLE_BATCH_TECHNIQUES.has(s.technique)) {
+          assert.notEqual(
+            s.technique,
+            nextStep.technique,
+            `${lv.id}: consecutive simple skill "${s.technique}" should be batched at step ${i}`,
+          );
+        }
       }
 
       // Check deducedEdges match the exact transition diff between beforeEdges and afterEdges.
@@ -191,4 +201,40 @@ test('HTML and main web app wire walkthrough button, chatbox panel, and controll
   const mainSrc = fs.readFileSync(path.resolve('src/web/main.ts'), 'utf8');
   assert.match(mainSrc, /createWalkthroughController\(/);
   assert.match(mainSrc, /\$\('done-walkthrough'\)\.addEventListener\('click'/);
+
+  const uiSrc = fs.readFileSync(path.resolve('src/web/walkthroughUi.ts'), 'utf8');
+  assert.match(uiSrc, /phase === 'explain'[\s\S]*:\s*null/);
+  assert.match(uiSrc, /wt-chain-btn/);
+  assert.match(uiSrc, /explainContradictionChain/);
+});
+
+test('contradiction chains for lookahead/bifurcation record full chain steps without vague wording', () => {
+  // Craft a puzzle needing lookahead/bifurcation or search official levels with lookahead/bifurcation.
+  const raw = fs.readFileSync(path.resolve('public/presets/betaller.json'), 'utf8');
+  const pack = parsePresetPack(JSON.parse(raw), 'betaller', { verifySolutions: false });
+  let testedChainCount = 0;
+  for (const lv of pack.levels) {
+    if (lv.stars < 3 || lv.stars > 5 || lv.puzzle.width * lv.puzzle.height > 49) continue;
+    const res = buildWalkthrough(lv.puzzle, { deadlineMs: Date.now() + 2500 });
+    const g = createEngine(lv.puzzle).grid;
+    for (const step of res.steps) {
+      if (!step.contradictionChain) continue;
+      testedChainCount++;
+      const ch = step.contradictionChain;
+      assert.ok(ch.conflictRule.length > 0);
+      assert.notEqual(ch.assumption.value, ch.conclusion.value);
+      for (const lang of ['zh', 'en', 'ko'] as const) {
+        const exp = explainWalkthroughStep(step, lv.puzzle, g, lang);
+        assert.ok(exp.chainExplanation, `Expected chainExplanation in ${lang}`);
+        const ce = explainContradictionChain(ch, lv.puzzle, g, lang);
+        assert.ok(ce.assumptionText.length > 0);
+        assert.ok(ce.conflictText.length > 0);
+        assert.ok(ce.conclusionText.length > 0);
+        assert.doesNotMatch(exp.summary, /within one propagation pass|short hypothetical|短步数内|짧게 따라가면/);
+      }
+      break;
+    }
+    if (testedChainCount >= 3) break;
+  }
+  assert.ok(testedChainCount >= 1, 'Expected to exercise at least 1 lookahead/bifurcation contradiction chain');
 });
