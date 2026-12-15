@@ -1,6 +1,6 @@
 import type { Grid } from '../grid.ts';
-import { otherCell } from '../grid.ts';
-import { WALL, type Comp, type State } from '../state.ts';
+import { edgeBetween, otherCell } from '../grid.ts';
+import { JOIN, UNKNOWN, WALL, type Comp, type State } from '../state.ts';
 import type { Labels, RoseClue } from '../types.ts';
 import type { Deduction, Rule } from './rule.ts';
 
@@ -21,6 +21,20 @@ export class RoseRule implements Rule {
   private heldCache: Int16Array;
   private baseHeld: Int16Array;
   private stack: number[] = [];
+  private treeEdges: number[] = [];
+  private conflictRules: Rule[] = [];
+
+  setConflictRules(rules: Rule[]): void {
+    this.conflictRules = rules.filter((r) => r.mergeConflict !== undefined && r !== this);
+  }
+
+  private hasConflict(state: State, A: Comp, B: Comp): boolean {
+    if (state.mergeConflict(A, B)) return true;
+    for (let i = 0; i < this.conflictRules.length; i++) {
+      if (this.conflictRules[i].mergeConflict!(state, A, B)) return true;
+    }
+    return false;
+  }
 
   constructor(clue: RoseClue, grid: Grid) {
     this.k = clue.symbolCount;
@@ -64,7 +78,7 @@ export class RoseRule implements Rule {
     return b < 0 || (a & b) !== 0;
   }
 
-  propagate(state: State, _out: Deduction[]): boolean {
+  propagate(state: State, out: Deduction[]): boolean {
     const full = (1 << this.k) - 1;
     const heldCache = this.heldCache;
     const ids = state.compIds;
@@ -75,6 +89,7 @@ export class RoseRule implements Rule {
       if (h < 0) return false;
       heldCache[comp.id] = h;
     }
+    const treeEdges = this.treeEdges;
     for (let i = 0; i < ids.length; i++) {
       const comp = compById[ids[i]]!;
       const have = heldCache[comp.id];
@@ -83,7 +98,251 @@ export class RoseRule implements Rule {
       // Each missing symbol must be reachable without crossing walls or
       // passing through a component that already holds a symbol we hold.
       const need = full & ~have;
-      if (!this.canReach(state, comp, have, need, heldCache)) return false;
+      treeEdges.length = 0;
+      if (!this.canReach(state, comp, have, need, heldCache, undefined, -1, treeEdges)) return false;
+      // rose-bridge (tier 3): any unknown witness tree edge whose removal disconnects
+      // a required symbol from `comp` must be JOIN.
+      for (let ti = 0; ti < treeEdges.length; ti++) {
+        const e = treeEdges[ti];
+        if (!this.canReach(state, comp, have, need, heldCache, undefined, e)) {
+          out.push({ edge: e, value: JOIN, technique: 'rose-bridge', tier: 3 });
+        }
+      }
+    }
+    if (this.k === 1 && !this.solitudeOwners(state, heldCache, out)) return false;
+    if (this.k >= 2 && !this.narrowExit(state, heldCache, out)) return false;
+    return true;
+  }
+
+  /**
+   * solitude-owner (tier 3): under 1-symbol Rose / Solitude, every neutral
+   * component must merge into a symbol-holding owner reachable via compatible
+   * neutral cells within that owner's capacity. If only 1 owner can reach a neutral
+   * component, wall off any open edge leading to incompatible or rival components.
+   */
+  private solitudeOwners(state: State, heldArr: Int16Array, out: Deduction[]): boolean {
+    const g = state.grid;
+    const ids = state.compIds;
+    const compById = state.compById;
+    const compOf = state.compOf;
+    const owners: Comp[] = [];
+    for (let i = 0; i < ids.length; i++) {
+      const c = compById[ids[i]]!;
+      if (heldArr[c.id] === 1) owners.push(c);
+    }
+    if (owners.length < 2) return true;
+
+    const reachCount = new Int32Array(g.cells);
+    const soleOwner = new Int32Array(g.cells).fill(-1);
+    const seen = this.seenStamp;
+    const stack = this.stack;
+
+    for (let oi = 0; oi < owners.length; oi++) {
+      const m = owners[oi];
+      if (this.stamp >= 0x7fffffff) { seen.fill(0); this.stamp = 0; }
+      const st = ++this.stamp;
+      stack.length = 0;
+      seen[m.id] = st;
+      for (let i = 0; i < m.cells.length; i++) stack.push(m.cells[i]);
+      while (stack.length) {
+        const c = stack.pop()!;
+        const es = g.adjEdge[c];
+        for (let i = 0; i < es.length; i++) {
+          const e = es[i];
+          if (state.edge[e] === WALL) continue;
+          const n = otherCell(g, e, c);
+          const oid = compOf[n];
+          if (seen[oid] === st) continue;
+          seen[oid] = st;
+          if (heldArr[oid] !== 0) continue;
+          const oc = compById[oid]!;
+          if (m.cells.length + oc.cells.length > m.hi) continue;
+          if (this.hasConflict(state, m, oc)) continue;
+          reachCount[oid]++;
+          soleOwner[oid] = oi;
+          for (let j = 0; j < oc.cells.length; j++) stack.push(oc.cells[j]);
+        }
+      }
+    }
+
+    for (let i = 0; i < ids.length; i++) {
+      const u = compById[ids[i]]!;
+      if (heldArr[u.id] !== 0) continue;
+      if (reachCount[u.id] === 0) return false;
+      if (reachCount[u.id] === 1) {
+        const oi = soleOwner[u.id];
+        const sole = owners[oi];
+        const nLo = Math.max(u.lo, sole.lo);
+        const nHi = Math.min(u.hi, sole.hi);
+        if (nLo > nHi) return false;
+        if (!state.narrow(u, nLo, nHi)) return false;
+        for (let ci = 0; ci < u.cells.length; ci++) {
+          const c = u.cells[ci];
+          const es = g.adjEdge[c];
+          for (let ei = 0; ei < es.length; ei++) {
+            const e = es[ei];
+            if (state.edge[e] !== UNKNOWN) continue;
+            const o = otherCell(g, e, c);
+            const vid = compOf[o];
+            if (vid === u.id || vid === sole.id) continue;
+            const v = compById[vid]!;
+            if (
+              heldArr[vid] !== 0 ||
+              this.hasConflict(state, sole, v) ||
+              (reachCount[vid] === 1 && soleOwner[vid] !== oi)
+            ) {
+              out.push({ edge: e, value: WALL, technique: 'solitude-owner', tier: 3 });
+            } else if (vid === sole.id || (reachCount[vid] === 1 && soleOwner[vid] === oi)) {
+              out.push({ edge: e, value: JOIN, technique: 'solitude-owner', tier: 3 });
+            }
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  /**
+   * rose-narrow-exit (tier 3): if two unknown edges {e1, e2} form a 2-edge cut
+   * isolating a small pocket S that holds 2 copies of some symbol `s` and 0 copies
+   * of another symbol `t`, both regions containing `s` must exit S via e1 and e2.
+   * Thus e1 and e2 are both JOIN, and any unknown edge connecting their outside
+   * endpoints directly is WALL.
+   */
+  private narrowExit(state: State, heldArr: Int16Array, out: Deduction[]): boolean {
+    const g = state.grid;
+    // Candidate cut edges: unknown edges adjacent to at least one symbol component or bounded by walls/frame.
+    const candidates: number[] = [];
+    for (let e = 0; e < g.edges; e++) {
+      if (state.edge[e] !== UNKNOWN) continue;
+      const a = g.edgeA[e];
+      const b = g.edgeB[e];
+      const ha = heldArr[state.compOf[a]];
+      const hb = heldArr[state.compOf[b]];
+      if (ha !== 0 || hb !== 0) { candidates.push(e); continue; }
+      let wa = 0;
+      let wb = 0;
+      const esa = g.adjEdge[a];
+      for (let i = 0; i < esa.length; i++) if (state.edge[esa[i]] === WALL) wa++;
+      const esb = g.adjEdge[b];
+      for (let i = 0; i < esb.length; i++) if (state.edge[esb[i]] === WALL) wb++;
+      if (esa.length - wa <= 2 || esb.length - wb <= 2) candidates.push(e);
+    }
+    if (candidates.length < 2) return true;
+
+    const disc = new Int32Array(g.cells);
+    const low = new Int32Array(g.cells);
+    const sub = new Int32Array(g.cells);
+    const dfsOrder = new Int32Array(g.cells);
+    const stackU = new Int32Array(g.cells);
+    const stackI = new Int32Array(g.cells);
+    const stackPE = new Int32Array(g.cells);
+    const symCounts = new Int32Array(this.k);
+    const seenEdges = new Set<number>();
+
+    const checkPocketCells = (e1: number, e2: number, pocketCells: number[]): void => {
+      symCounts.fill(0);
+      for (let idx = 0; idx < pocketCells.length; idx++) {
+        const s = this.symbolOf[pocketCells[idx]];
+        if (s >= 0) symCounts[s]++;
+      }
+      let hasPair = false;
+      let hasZero = false;
+      for (let s = 0; s < this.k; s++) {
+        if (symCounts[s] === 2) hasPair = true;
+        else if (symCounts[s] === 0) hasZero = true;
+      }
+      if (!hasPair || !hasZero) return;
+      if (state.edge[e1] === UNKNOWN) out.push({ edge: e1, value: JOIN, technique: 'rose-narrow-exit', tier: 3 });
+      if (state.edge[e2] === UNKNOWN) out.push({ edge: e2, value: JOIN, technique: 'rose-narrow-exit', tier: 3 });
+      const inPocket = new Uint8Array(g.cells);
+      for (let idx = 0; idx < pocketCells.length; idx++) inPocket[pocketCells[idx]] = 1;
+      const o1 = inPocket[g.edgeA[e1]] ? g.edgeB[e1] : g.edgeA[e1];
+      const o2 = inPocket[g.edgeA[e2]] ? g.edgeB[e2] : g.edgeA[e2];
+      const between = edgeBetween(g, o1, o2);
+      if (between >= 0 && state.edge[between] === UNKNOWN) {
+        out.push({ edge: between, value: WALL, technique: 'rose-narrow-exit', tier: 3 });
+      }
+    };
+
+    const inSub = new Uint8Array(g.cells);
+
+    for (let ci = 0; ci < candidates.length; ci++) {
+      const e1 = candidates[ci];
+      // Run Tarjan bridge search from g.edgeA[e1] skipping edge e1 to detect small 2-edge cuts {e1, e2}.
+      disc.fill(-1);
+      let time = 0;
+      const root = g.edgeA[e1];
+      let sp = 1;
+      stackU[0] = root;
+      stackI[0] = 0;
+      stackPE[0] = -1;
+      dfsOrder[time] = root;
+      disc[root] = low[root] = time++;
+      sub[root] = 1;
+      const bridges: [number, number][] = [];
+
+      while (sp > 0) {
+        const top = sp - 1;
+        const u = stackU[top];
+        const es = g.adjEdge[u];
+        const ei = stackI[top];
+        if (ei < es.length) {
+          stackI[top] = ei + 1;
+          const e = es[ei];
+          if (e === e1 || e === stackPE[top] || state.edge[e] === WALL) continue;
+          const v = otherCell(g, e, u);
+          if (disc[v] < 0) {
+            dfsOrder[time] = v;
+            disc[v] = low[v] = time++;
+            sub[v] = 1;
+            stackU[sp] = v;
+            stackI[sp] = 0;
+            stackPE[sp] = e;
+            sp++;
+          } else if (disc[v] < low[u]) {
+            low[u] = disc[v];
+          }
+          continue;
+        }
+        sp--;
+        if (sp === 0) break;
+        const p = stackU[sp - 1];
+        if (low[u] < low[p]) low[p] = low[u];
+        sub[p] += sub[u];
+        if (low[u] > disc[p]) bridges.push([stackPE[top], u]);
+      }
+
+      // Only if e1 and e2 remain connected without crossing both: if edgeB[e1] was NOT reached,
+      // then e1 itself was a 1-edge bridge (already covered by rose-bridge).
+      if (disc[g.edgeB[e1]] < 0) continue;
+      for (let bi = 0; bi < bridges.length; bi++) {
+        const [e2, u] = bridges[bi];
+        if (e2 < e1 || state.edge[e2] !== UNKNOWN) continue;
+        // {e1, e2} is a 2-edge cut iff edgeB[e1] lies on the opposite side of e2 from edgeA[e1]!
+        const bInSub = disc[g.edgeB[e1]] >= disc[u] && disc[g.edgeB[e1]] < disc[u] + sub[u];
+        if (!bInSub) continue;
+        const s1 = sub[u];
+        const s2 = time - s1;
+        if ((s1 >= 2 && s1 <= 14) || (s2 >= 2 && s2 <= 14)) {
+          const key = e1 * g.edges + e2;
+          if (!seenEdges.has(key)) {
+            seenEdges.add(key);
+            if (s1 >= 2 && s1 <= 14) {
+              const cells1: number[] = [];
+              for (let k = disc[u]; k < disc[u] + s1; k++) cells1.push(dfsOrder[k]);
+              checkPocketCells(e1, e2, cells1);
+            }
+            if (s2 >= 2 && s2 <= 14) {
+              for (let k = disc[u]; k < disc[u] + s1; k++) inSub[dfsOrder[k]] = 1;
+              const cells2: number[] = [];
+              for (let k = 0; k < time; k++) if (!inSub[dfsOrder[k]]) cells2.push(dfsOrder[k]);
+              for (let k = disc[u]; k < disc[u] + s1; k++) inSub[dfsOrder[k]] = 0;
+              checkPocketCells(e1, e2, cells2);
+            }
+          }
+        }
+      }
     }
     return true;
   }
@@ -158,6 +417,8 @@ export class RoseRule implements Rule {
     need: number,
     heldArr: Int16Array,
     witnessOut?: number[],
+    skipEdge = -1,
+    treeEdgesOut?: number[],
   ): boolean {
     const g = state.grid;
     if (this.stamp >= 0x7fffffff) {
@@ -177,7 +438,7 @@ export class RoseRule implements Rule {
       const es = g.adjEdge[c];
       for (let i = 0; i < es.length; i++) {
         const e = es[i];
-        if (state.edge[e] === WALL) continue;
+        if (e === skipEdge || state.edge[e] === WALL) continue;
         const n = otherCell(g, e, c);
         const oid = state.compOf[n];
         if (seen[oid] === st) continue;
@@ -185,8 +446,9 @@ export class RoseRule implements Rule {
         const h = heldArr[oid];
         if ((h & have) !== 0) continue;
         const oc = state.compById[oid]!;
-        if (state.mergeConflict(comp, oc)) continue;
+        if (this.hasConflict(state, comp, oc)) continue;
         if (witnessOut) witnessOut.push(oid);
+        if (treeEdgesOut && state.edge[e] === UNKNOWN) treeEdgesOut.push(e);
         found |= h;
         if ((found & need) === need) return true;
         const ocCells = oc.cells;

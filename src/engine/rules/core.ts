@@ -112,6 +112,17 @@ export class CoreRule implements Rule {
   /** composable[s] = a pocket of s cells can be filled by whole regions; null when nothing bounds region areas */
   private composable: Uint8Array | null | undefined;
   private singleSize = false;
+  private exactModCache = new Map<number, Uint8Array>();
+
+  private exactModTable(cells: number, sz: number): Uint8Array {
+    let ok = this.exactModCache.get(sz);
+    if (!ok || ok.length !== cells + 1) {
+      ok = new Uint8Array(cells + 1);
+      for (let s = 0; s <= cells; s += sz) ok[s] = 1;
+      this.exactModCache.set(sz, ok);
+    }
+    return ok;
+  }
 
   private buildComposable(cells: number): void {
     let lo = 1;
@@ -165,7 +176,23 @@ export class CoreRule implements Rule {
    */
   private pockets(state: State, push: (e: number, v: 1 | 2, t: string, tier: number) => void): boolean {
     if (this.composable === undefined) this.buildComposable(state.grid.cells);
-    const ok = this.composable;
+    let ok = this.composable;
+    let tier = this.singleSize ? 1 : 2;
+    for (let i = 0; i < this.rules.length; i++) {
+      const r = this.rules[i] as Rule & { currentExactSize?: () => number | null };
+      const exact = r.currentExactSize?.();
+      if (exact && exact > 1) {
+        const modOk = this.exactModTable(state.grid.cells, exact);
+        if (!ok) {
+          ok = modOk;
+        } else {
+          const combined = new Uint8Array(ok.length);
+          for (let s = 0; s < ok.length; s++) combined[s] = ok[s] & modOk[s];
+          ok = combined;
+        }
+        tier = 2;
+      }
+    }
     if (!ok) return true;
     const g = state.grid;
     const scratch = scratchFor(g);
@@ -178,7 +205,6 @@ export class CoreRule implements Rule {
     const bridgeE = scratch.pBridgeE;
     const bridgeChild = scratch.pBridgeChild;
     disc.fill(-1);
-    const tier = this.singleSize ? 1 : 2;
     let time = 0;
     for (let root = 0; root < g.cells; root++) {
       if (!g.active[root] || disc[root] >= 0) continue;
@@ -417,8 +443,92 @@ export class CoreRule implements Rule {
         const comp = compById[ids[i]];
         if (comp && !checkComp(comp)) return false;
       }
+      if (!this.areaBudget(state, push, scratch, cStamp)) return false;
     }
     return skipPockets ? true : this.pockets(state, push);
+  }
+
+  /**
+   * area-budget (tier 3): if a clique of pairwise-conflicting components already
+   * accounts for all `grid.activeCount` cells via `sum(lo)`, every member is pinned
+   * to `hi = lo`, and any remaining component `u` can only merge into clique members
+   * compatible with it within remaining capacity.
+   */
+  private areaBudget(
+    state: State,
+    push: (e: number, v: 1 | 2, t: string, tier: number) => void,
+    scratch: Scratch,
+    cStamp: number,
+  ): boolean {
+    const g = state.grid;
+    const comps: Comp[] = [];
+    for (const comp of state.comps.values()) {
+      if (comp.lo >= 2 || comp.hi === 1) comps.push(comp);
+    }
+    if (comps.length < 2) return true;
+    comps.sort((a, b) => ((b.lo === b.hi ? 1000 : 0) + b.lo) - ((a.lo === a.hi ? 1000 : 0) + a.lo));
+
+    const clique: Comp[] = [];
+    let sumLo = 0;
+    for (let i = 0; i < comps.length; i++) {
+      const c = comps[i];
+      let ok = true;
+      for (let j = 0; j < clique.length; j++) {
+        if (!this.conflict(state, c, clique[j], scratch, cStamp)) { ok = false; break; }
+      }
+      if (ok) {
+        clique.push(c);
+        sumLo += c.lo;
+        if (sumLo > g.activeCount) return false;
+      }
+    }
+    if (clique.length < 2 || sumLo !== g.activeCount) return true;
+
+    const inClique = new Uint8Array(g.cells);
+    for (let i = 0; i < clique.length; i++) {
+      const m = clique[i];
+      inClique[m.id] = 1;
+      if (m.hi > m.lo && !state.narrow(m, m.lo, m.lo)) return false;
+    }
+
+    const compById = state.compById;
+    const compOf = state.compOf;
+    const ids = state.compIds;
+    for (let i = 0; i < ids.length; i++) {
+      const u = compById[ids[i]]!;
+      if (inClique[u.id]) continue;
+      let feasibleCount = 0;
+      let sole: Comp | null = null;
+      for (let j = 0; j < clique.length; j++) {
+        const m = compById[clique[j].id] ?? clique[j];
+        if (m.cells.length + u.cells.length > m.lo) continue;
+        if (this.conflict(state, m, u, scratch, cStamp)) continue;
+        feasibleCount++;
+        sole = m;
+        if (feasibleCount > 1) break;
+      }
+      if (feasibleCount === 0) return false;
+      if (feasibleCount === 1 && sole) {
+        if (!state.narrow(u, u.lo, sole.lo)) return false;
+        const uCells = u.cells;
+        for (let ci = 0; ci < uCells.length; ci++) {
+          const c = uCells[ci];
+          const es = g.adjEdge[c];
+          for (let ei = 0; ei < es.length; ei++) {
+            const e = es[ei];
+            if (state.edge[e] !== UNKNOWN) continue;
+            const o = otherCell(g, e, c);
+            const vid = compOf[o];
+            if (vid === u.id || vid === sole.id) continue;
+            const v = compById[vid]!;
+            if (this.conflict(state, sole, v, scratch, cStamp)) {
+              push(e, WALL, 'area-budget', 3);
+            }
+          }
+        }
+      }
+    }
+    return true;
   }
 
   /**

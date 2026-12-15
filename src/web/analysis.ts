@@ -441,7 +441,7 @@ export function findViolations(puzzle: Puzzle, ps: PlayerState): Violations {
         const walls = edges.filter((e) => isSeparated(e)).length;
         const joins = edges.filter((e) => !isSeparated(e) && ps.paint[g.edgeA[e]] !== 0 && ps.paint[g.edgeA[e]] === ps.paint[g.edgeB[e]]).length;
         const cells = vertexCells(g, x, y).filter((c) => c >= 0);
-        if (bricky && edges.length === 4 && walls === 4) flag(cells);
+        if (bricky && ((edges.length === 4 && walls === 4) || (cells.length === 3 && edges.length === 2 && walls === 2))) flag(cells);
         if (loopy && walls % 2 === 1 && (edges.length === 1 || walls + joins === edges.length)) flag(cells);
       }
     }
