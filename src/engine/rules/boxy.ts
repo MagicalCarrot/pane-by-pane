@@ -1,9 +1,34 @@
 import type { Grid } from '../grid.ts';
 import { otherCell } from '../grid.ts';
-import { isRectangleKey } from '../shape.ts';
+import { allPolyominoes, canonical, isRectangleKey, type Pt, type ShapeKey } from '../shape.ts';
 import { JOIN, UNKNOWN, WALL, type Comp, type State } from '../state.ts';
 import type { Labels } from '../types.ts';
 import type { Deduction, RegionSizes, Rule } from './rule.ts';
+
+const NON_RECT_3: ShapeKey[] = allPolyominoes(3).filter((k) => !isRectangleKey(k));
+const NON_RECT_4: ShapeKey[] = allPolyominoes(4).filter((k) => !isRectangleKey(k));
+
+const rectShapeCache = new Map<string, ShapeKey[]>();
+function rectKeysInRange(lo: number, hi: number, maxW: number, maxH: number): ShapeKey[] {
+  const smallLim = Math.min(maxW, maxH);
+  const largeLim = Math.max(maxW, maxH);
+  const key = `${lo}:${hi}:${smallLim}:${largeLim}`;
+  let hit = rectShapeCache.get(key);
+  if (hit) return hit;
+  hit = [];
+  for (let w = 1; w <= smallLim; w++) {
+    for (let h = w; h <= largeLim; h++) {
+      const area = w * h;
+      if (area > hi) break;
+      if (area < lo) continue;
+      const pts: Pt[] = [];
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) pts.push([x, y]);
+      hit.push(canonical(pts));
+    }
+  }
+  rectShapeCache.set(key, hit);
+  return hit;
+}
 
 /** Bounding box of a cell set. */
 function bbox(w: number, cells: readonly number[]): { x0: number; x1: number; y0: number; y1: number } {
@@ -58,6 +83,26 @@ const MAX_RECTS = 60;
  */
 export class BoxyRule implements Rule {
   readonly kind = 'boxy';
+  private readonly ownerCells: number[] | null;
+  private readonly hasShapeRule: boolean;
+  private conflictRules: Rule[] = [];
+
+  constructor(ownerCells: number[] | null = null, hasShapeRule = false) {
+    this.ownerCells = ownerCells && ownerCells.length >= 2 ? ownerCells : null;
+    this.hasShapeRule = hasShapeRule;
+  }
+
+  setConflictRules(rules: Rule[]): void {
+    this.conflictRules = rules.filter((r) => r.mergeConflict !== undefined && r !== this);
+  }
+
+  private hasConflict(state: State, A: Comp, B: Comp): boolean {
+    if (state.mergeConflict(A, B)) return true;
+    for (let i = 0; i < this.conflictRules.length; i++) {
+      if (this.conflictRules[i].mergeConflict!(state, A, B)) return true;
+    }
+    return false;
+  }
 
   init(state: State): boolean {
     for (const comp of state.comps.values()) if (!this.dropNonRect(state, comp)) return false;
@@ -84,6 +129,11 @@ export class BoxyRule implements Rule {
     for (const rawComp of state.comps.values()) {
       if (!this.dropNonRect(state, rawComp)) return false;
       let comp = state.compById[rawComp.id]!;
+      if (comp.shapes === null && ((comp.lo === comp.hi && comp.lo <= 12) || (this.hasShapeRule && comp.hi <= 10))) {
+        const rects = rectKeysInRange(comp.lo, comp.hi, g.w, g.h).filter((k) => !comp.notShapes.has(k));
+        if (!state.restrictShapes(comp, rects)) return false;
+        comp = state.compById[comp.id]!;
+      }
       const b = bbox(g.w, comp.cells);
       const area = (b.x1 - b.x0 + 1) * (b.y1 - b.y0 + 1);
       if (!state.narrow(comp, area, comp.hi)) return false;
@@ -112,6 +162,201 @@ export class BoxyRule implements Rule {
       }
       if (state.isClosed(comp) || comp.cells.length === comp.hi) continue;
       if (!this.rectangles(state, comp, b, out)) return false;
+    }
+    if (!this.uniqueOwner(state, out)) return false;
+    return true;
+  }
+
+  /** Collect all valid bounding rectangles for `comp` if within MAX_RECTS; null if > MAX_RECTS. */
+  private collectRects(
+    state: State,
+    comp: Comp,
+    b: ReturnType<typeof bbox>,
+  ): { x0: number; x1: number; y0: number; y1: number }[] | null {
+    const g = state.grid;
+    const h = b.y1 - b.y0 + 1;
+    const w = b.x1 - b.x0 + 1;
+    if (state.isClosed(comp) || comp.cells.length === comp.hi) {
+      if (w * h !== comp.cells.length || w * h < comp.lo || w * h > comp.hi) return [];
+      return [b];
+    }
+    const spans = (len: number, lo0: number, hi0: number, size: number) =>
+      Math.max(0, Math.min(lo0, size - len) - Math.max(0, hi0 - len + 1) + 1);
+    let combos = 0;
+    for (let rw = w; rw <= g.w && combos <= MAX_RECTS; rw++) {
+      const cx = spans(rw, b.x0, b.x1, g.w);
+      if (!cx) continue;
+      for (let rh = h; rh <= g.h; rh++) {
+        const area = rw * rh;
+        if (area > comp.hi) break;
+        if (area < comp.lo) continue;
+        combos += cx * spans(rh, b.y0, b.y1, g.h);
+      }
+    }
+    if (combos > MAX_RECTS) return null;
+    const rects: { x0: number; x1: number; y0: number; y1: number }[] = [];
+    for (let x0 = b.x0; x0 >= 0; x0--) {
+      for (let x1 = b.x1; x1 < g.w; x1++) {
+        const rw = x1 - x0 + 1;
+        if (rw * h > comp.hi) break;
+        for (let y0 = b.y0; y0 >= 0; y0--) {
+          for (let y1 = b.y1; y1 < g.h; y1++) {
+            const area = rw * (y1 - y0 + 1);
+            if (area > comp.hi) break;
+            if (area < comp.lo) continue;
+            if (!this.rectOk(state, comp, x0, x1, y0, y1)) continue;
+            rects.push({ x0, x1, y0, y1 });
+          }
+        }
+      }
+    }
+    return rects;
+  }
+
+  /**
+   * boxy-unique-owner (tier 3): when a complete pairwise-conflicting set of
+   * owner components accounts for every region on the board, every active cell
+   * must be covered by at least one owner's valid rectangles, and a cell covered
+   * by only one owner forces that owner's rectangles to contain it.
+   */
+  private uniqueOwner(state: State, out: Deduction[]): boolean {
+    const g = state.grid;
+    const owners: Comp[] = [];
+    const seenOwner = new Set<number>();
+    if (this.ownerCells) {
+      for (const c of this.ownerCells) {
+        const comp = state.comp(c);
+        if (!seenOwner.has(comp.id)) {
+          seenOwner.add(comp.id);
+          owners.push(comp);
+        }
+      }
+    } else {
+      let sum = 0;
+      const exact: Comp[] = [];
+      for (const comp of state.comps.values()) {
+        if (comp.lo === comp.hi && comp.lo >= 2) {
+          exact.push(comp);
+          sum += comp.lo;
+        }
+      }
+      if (sum !== g.activeCount || exact.length < 2) return true;
+      let pairwise = true;
+      for (let i = 0; i < exact.length && pairwise; i++) {
+        for (let j = i + 1; j < exact.length; j++) {
+          if (!this.hasConflict(state, exact[i], exact[j])) { pairwise = false; break; }
+        }
+      }
+      if (!pairwise) return true;
+      owners.push(...exact);
+    }
+    if (owners.length < 2) return true;
+    for (let i = 0; i < owners.length; i++) {
+      for (let j = i + 1; j < owners.length; j++) {
+        if (!this.hasConflict(state, owners[i], owners[j])) return true;
+      }
+    }
+    const ownerRects: { x0: number; x1: number; y0: number; y1: number }[][] = [];
+    const coverCount = new Int32Array(g.cells);
+    const soleOwner = new Int32Array(g.cells).fill(-1);
+    const scratch = boxyScratchFor(g);
+    for (let oi = 0; oi < owners.length; oi++) {
+      const comp = owners[oi];
+      const rects = this.collectRects(state, comp, bbox(g.w, comp.cells));
+      if (rects === null) return true; // incomplete enumeration: abort safely
+      if (rects.length === 0) return false;
+      ownerRects.push(rects);
+      if (scratch.stamp >= 0x7fffffff) { scratch.seenStamp.fill(0); scratch.stamp = 0; }
+      const st = ++scratch.stamp;
+      for (let ri = 0; ri < rects.length; ri++) {
+        const r = rects[ri];
+        for (let y = r.y0; y <= r.y1; y++) {
+          for (let x = r.x0; x <= r.x1; x++) {
+            const c = y * g.w + x;
+            if (scratch.seenStamp[c] !== st) {
+              scratch.seenStamp[c] = st;
+              coverCount[c]++;
+              soleOwner[c] = oi;
+            }
+          }
+        }
+      }
+    }
+
+    const forcedForOwner: number[][] = Array.from({ length: owners.length }, () => []);
+    for (let c = 0; c < g.cells; c++) {
+      if (!g.active[c]) continue;
+      if (coverCount[c] === 0) return false;
+      if (coverCount[c] === 1) {
+        const oi = soleOwner[c];
+        if (state.compOf[c] !== owners[oi].id) forcedForOwner[oi].push(c);
+      }
+    }
+
+    for (let e = 0; e < g.edges; e++) {
+      if (state.edge[e] !== UNKNOWN) continue;
+      const a = g.edgeA[e];
+      const b = g.edgeB[e];
+      if (coverCount[a] === 1 && coverCount[b] === 1 && soleOwner[a] !== soleOwner[b]) {
+        out.push({ edge: e, value: WALL, technique: 'boxy-unique-owner', tier: 3 });
+      }
+    }
+
+    for (let oi = 0; oi < owners.length; oi++) {
+      const forced = forcedForOwner[oi];
+      if (forced.length === 0) continue;
+      const comp = owners[oi];
+      const filtered = ownerRects[oi].filter((r) => {
+        for (const fc of forced) {
+          const fx = fc % g.w;
+          const fy = (fc - fx) / g.w;
+          if (fx < r.x0 || fx > r.x1 || fy < r.y0 || fy > r.y1) return false;
+        }
+        return true;
+      });
+      if (filtered.length === 0) return false;
+      if (scratch.stamp >= 0x7fffffff) { scratch.seenStamp.fill(0); scratch.stamp = 0; }
+      const st = ++scratch.stamp;
+      const count = filtered.length;
+      for (const r of filtered) {
+        for (let y = r.y0; y <= r.y1; y++) {
+          for (let x = r.x0; x <= r.x1; x++) {
+            const c = y * g.w + x;
+            if (scratch.seenStamp[c] !== st) {
+              scratch.seenStamp[c] = st;
+              scratch.inter[c] = 1;
+            } else {
+              scratch.inter[c]++;
+            }
+          }
+        }
+      }
+      for (const c of comp.cells) {
+        const es = g.adjEdge[c];
+        for (let i = 0; i < es.length; i++) {
+          const e = es[i];
+          if (state.edge[e] !== UNKNOWN) continue;
+          const o = g.adj[c][i];
+          if (scratch.seenStamp[o] !== st) out.push({ edge: e, value: WALL, technique: 'boxy-unique-owner', tier: 3 });
+          else if (scratch.inter[o] === count) out.push({ edge: e, value: JOIN, technique: 'boxy-unique-owner', tier: 3 });
+        }
+      }
+      const r0 = filtered[0];
+      for (let y = r0.y0; y <= r0.y1; y++) {
+        for (let x = r0.x0; x <= r0.x1; x++) {
+          const c = y * g.w + x;
+          if (scratch.seenStamp[c] !== st || scratch.inter[c] !== count) continue;
+          const es = g.adjEdge[c];
+          for (let i = 0; i < es.length; i++) {
+            const e = es[i];
+            if (state.edge[e] !== UNKNOWN) continue;
+            const o = g.adj[c][i];
+            if (scratch.seenStamp[o] === st && scratch.inter[o] === count) {
+              out.push({ edge: e, value: JOIN, technique: 'boxy-unique-owner', tier: 3 });
+            }
+          }
+        }
+      }
     }
     return true;
   }
@@ -192,7 +437,7 @@ export class BoxyRule implements Rule {
         if (!g.active[c]) return false;
         const oc = state.comp(c);
         if (oc !== comp) {
-          if (state.mergeConflict(comp, oc)) return false;
+          if (this.hasConflict(state, comp, oc)) return false;
           // the other component must lie entirely inside the rectangle
           for (const d of oc.cells) {
             const dx = d % g.w;
@@ -286,6 +531,19 @@ export class NonBoxyRule implements Rule {
     for (const rawComp of state.comps.values()) {
       if (!this.dropRect(state, rawComp)) return false;
       let comp = state.compById[rawComp.id]!;
+      // Pin non-rectangle shape sets for small bounded components (size <= 4) so shape-place applies.
+      if (comp.shapes === null && comp.hi <= 4) {
+        if (comp.lo > comp.hi) return false;
+        const allowed: ShapeKey[] = [];
+        if (comp.lo <= 3 && comp.hi >= 3) {
+          for (const k of NON_RECT_3) if (!comp.notShapes.has(k)) allowed.push(k);
+        }
+        if (comp.lo <= 4 && comp.hi >= 4) {
+          for (const k of NON_RECT_4) if (!comp.notShapes.has(k)) allowed.push(k);
+        }
+        if (!state.restrictShapes(comp, allowed)) return false;
+        comp = state.compById[comp.id]!;
+      }
       if (!isRectangle(g.w, comp.cells)) continue;
       // a rectangle must grow: at least one more cell
       if (!state.narrow(comp, comp.cells.length + 1, comp.hi)) return false;
@@ -301,6 +559,105 @@ export class NonBoxyRule implements Rule {
       }
       if (exits === 0) return false;
       if (exits === 1) out.push({ edge: last, value: JOIN, technique: 'forced-exit', tier: 2 });
+    }
+    return this.checkCavity(state, out);
+  }
+
+  /**
+   * nonboxy-cavity (tier 2): a non-wall connected pocket of 3..5 cells whose
+   * shape is already a rectangle is impossible (even split into <=2 parts,
+   * at least one piece has size 1 or 2, which is a rectangle). Any unknown
+   * bridge cutting off a 3..5-cell rectangular pocket must be JOIN.
+   */
+  private checkCavity(state: State, out: Deduction[]): boolean {
+    const g = state.grid;
+    const disc = new Int32Array(g.cells).fill(-1);
+    const low = new Int32Array(g.cells);
+    const sub = new Int32Array(g.cells);
+    const dfsOrder = new Int32Array(g.cells);
+    const stackU = new Int32Array(g.cells);
+    const stackI = new Int32Array(g.cells);
+    const stackPE = new Int32Array(g.cells);
+    const bridges: [number, number][] = [];
+    const inSub = new Uint8Array(g.cells);
+    let time = 0;
+
+    for (let root = 0; root < g.cells; root++) {
+      if (!g.active[root] || disc[root] >= 0) continue;
+      const rootTime = time;
+      let sp = 1;
+      stackU[0] = root;
+      stackI[0] = 0;
+      stackPE[0] = -1;
+      dfsOrder[time] = root;
+      disc[root] = low[root] = time++;
+      sub[root] = 1;
+      bridges.length = 0;
+
+      while (sp > 0) {
+        const top = sp - 1;
+        const u = stackU[top];
+        const es = g.adjEdge[u];
+        const ei = stackI[top];
+        if (ei < es.length) {
+          stackI[top] = ei + 1;
+          const e = es[ei];
+          if (e === stackPE[top] || state.edge[e] === WALL) continue;
+          const v = otherCell(g, e, u);
+          if (disc[v] < 0) {
+            dfsOrder[time] = v;
+            disc[v] = low[v] = time++;
+            sub[v] = 1;
+            stackU[sp] = v;
+            stackI[sp] = 0;
+            stackPE[sp] = e;
+            sp++;
+          } else if (disc[v] < low[u]) {
+            low[u] = disc[v];
+          }
+          continue;
+        }
+        sp--;
+        if (sp === 0) break;
+        const p = stackU[sp - 1];
+        if (low[u] < low[p]) low[p] = low[u];
+        sub[p] += sub[u];
+        if (low[u] > disc[p]) bridges.push([stackPE[top], u]);
+      }
+
+      const total = sub[root];
+      if (total <= 5) {
+        const compCells: number[] = [];
+        for (let k = rootTime; k < rootTime + total; k++) compCells.push(dfsOrder[k]);
+        if (isRectangle(g.w, compCells)) return false;
+      }
+
+      for (let bi = 0; bi < bridges.length; bi++) {
+        const [e, u] = bridges[bi];
+        if (state.edge[e] !== UNKNOWN) continue;
+        const s1 = sub[u];
+        const s2 = total - s1;
+        if (s1 >= 3 && s1 <= 5) {
+          const side1: number[] = [];
+          for (let k = disc[u]; k < disc[u] + s1; k++) side1.push(dfsOrder[k]);
+          if (isRectangle(g.w, side1)) {
+            out.push({ edge: e, value: JOIN, technique: 'nonboxy-cavity', tier: 2 });
+            continue;
+          }
+        }
+        if (s2 >= 3 && s2 <= 5) {
+          for (let k = disc[u]; k < disc[u] + s1; k++) inSub[dfsOrder[k]] = 1;
+          const side2: number[] = [];
+          for (let k = rootTime; k < rootTime + total; k++) {
+            const c = dfsOrder[k];
+            if (!inSub[c]) side2.push(c);
+          }
+          for (let k = disc[u]; k < disc[u] + s1; k++) inSub[dfsOrder[k]] = 0;
+          if (isRectangle(g.w, side2)) {
+            out.push({ edge: e, value: JOIN, technique: 'nonboxy-cavity', tier: 2 });
+          }
+        }
+      }
     }
     return true;
   }

@@ -118,6 +118,7 @@ export class Board {
   hint: Hint | Mistake | null = null;
   /** 1 = where to look, 2 = what to do */
   hintStage = 1;
+  walkthrough: WalkthroughOverlay | null = null;
   /** cells violating a rule (drawn with dark-red hatching) */
   errors: Set<number> = new Set();
   /** fixed walls the player painted across (drawn hatched) */
@@ -1194,6 +1195,34 @@ export class Board {
         ctx.fillRect(cellX(h.focus), cellY(h.focus), s, s);
       }
     }
+    if (this.walkthrough && this.walkthrough.focusCells.length > 0) {
+      ctx.save();
+      ctx.fillStyle = theme === 'dark' ? 'rgba(56,189,248,0.22)' : 'rgba(14,165,233,0.20)';
+      ctx.strokeStyle = theme === 'dark' ? 'rgba(125,211,252,0.65)' : 'rgba(2,132,199,0.55)';
+      ctx.lineWidth = Math.max(1.5, s * 0.045);
+      for (const c of this.walkthrough.focusCells) {
+        if (!g.active[c]) continue;
+        const x = cellX(c);
+        const y = cellY(c);
+        ctx.fillRect(x, y, s, s);
+        ctx.strokeRect(x + 1, y + 1, s - 2, s - 2);
+      }
+      ctx.restore();
+    }
+    if (this.walkthrough?.conflictCells && this.walkthrough.conflictCells.length > 0) {
+      ctx.save();
+      ctx.fillStyle = theme === 'dark' ? 'rgba(248,113,113,0.32)' : 'rgba(220,38,38,0.28)';
+      ctx.strokeStyle = theme === 'dark' ? '#f87171' : '#dc2626';
+      ctx.lineWidth = Math.max(2, s * 0.06);
+      for (const c of this.walkthrough.conflictCells) {
+        if (!g.active[c]) continue;
+        const x = cellX(c);
+        const y = cellY(c);
+        ctx.fillRect(x, y, s, s);
+        ctx.strokeRect(x + 1.5, y + 1.5, s - 3, s - 3);
+      }
+      ctx.restore();
+    }
 
     // clues, etched into the glass (they fade once the window is done)
     ctx.textAlign = 'center';
@@ -1497,6 +1526,155 @@ export class Board {
         ctx.font = `bold ${Math.round(s * sizeScale)}px sans-serif`;
         ctx.fillText(String(areaCount), cx, cy + 1);
       });
+    }
+
+    if (this.walkthrough) {
+      const wt = this.walkthrough;
+      const edgeCoords = (e: number): [number, number, number, number, boolean] => {
+        const a = g.edgeA[e];
+        const b = g.edgeB[e];
+        const ax = a % g.w;
+        const ay = (a - ax) / g.w;
+        const bx = b % g.w;
+        const by = (b - bx) / g.w;
+        if (ax === bx) {
+          const y = pad + Math.max(ay, by) * s;
+          const x = pad + ax * s;
+          return [x, y, x + s, y, true];
+        }
+        const x = pad + Math.max(ax, bx) * s;
+        const y = pad + ay * s;
+        return [x, y, x, y + s, false];
+      };
+
+      ctx.save();
+      ctx.lineCap = 'round';
+      // 1. Context edges (existing walls/clues supporting the deduction)
+      for (const fe of wt.focusEdges) {
+        if (fe.role !== 'context') continue;
+        const [x1, y1, x2, y2] = edgeCoords(fe.edge);
+        ctx.strokeStyle = theme === 'dark' ? 'rgba(251,191,36,0.75)' : 'rgba(217,119,6,0.68)';
+        ctx.lineWidth = Math.max(4, s * 0.16);
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+      }
+      // 2. Target, assumed, and conflict edges
+      for (const fe of wt.focusEdges) {
+        if (fe.role === 'context') continue;
+        const [x1, y1, x2, y2, horiz] = edgeCoords(fe.edge);
+        const mx = (x1 + x2) / 2;
+        const my = (y1 + y2) / 2;
+        if (fe.role === 'wall') {
+          ctx.strokeStyle = theme === 'dark' ? 'rgba(251,113,133,0.34)' : 'rgba(225,29,72,0.28)';
+          ctx.lineWidth = Math.max(9, s * 0.32);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+
+          ctx.strokeStyle = theme === 'dark' ? '#fb7185' : '#e11d48';
+          ctx.lineWidth = Math.max(3, s * 0.13);
+          ctx.setLineDash(wt.applied ? [] : [Math.max(4, s * 0.14), Math.max(3, s * 0.1)]);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        } else if (fe.role === 'assume-wall' || fe.role === 'assume-join') {
+          ctx.strokeStyle = theme === 'dark' ? 'rgba(192,132,252,0.34)' : 'rgba(147,51,234,0.26)';
+          ctx.lineWidth = Math.max(9, s * 0.32);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+
+          ctx.strokeStyle = theme === 'dark' ? '#c084fc' : '#9333ea';
+          ctx.lineWidth = Math.max(2.8, s * 0.12);
+          ctx.setLineDash([Math.max(4, s * 0.14), Math.max(3, s * 0.1)]);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          if (fe.role === 'assume-join') {
+            const half = Math.max(4, s * 0.18);
+            ctx.beginPath();
+            if (horiz) {
+              ctx.moveTo(mx, my - half);
+              ctx.lineTo(mx, my + half);
+            } else {
+              ctx.moveTo(mx - half, my);
+              ctx.lineTo(mx + half, my);
+            }
+            ctx.stroke();
+          }
+        } else if (fe.role === 'conflict') {
+          ctx.strokeStyle = theme === 'dark' ? 'rgba(248,113,113,0.42)' : 'rgba(220,38,38,0.34)';
+          ctx.lineWidth = Math.max(10, s * 0.35);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+
+          ctx.strokeStyle = theme === 'dark' ? '#f87171' : '#dc2626';
+          ctx.lineWidth = Math.max(3.2, s * 0.14);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          const xr = Math.max(4, s * 0.14);
+          ctx.moveTo(mx - xr, my - xr);
+          ctx.lineTo(mx + xr, my + xr);
+          ctx.moveTo(mx + xr, my - xr);
+          ctx.lineTo(mx - xr, my + xr);
+          ctx.stroke();
+        } else {
+          ctx.strokeStyle = theme === 'dark' ? 'rgba(52,211,153,0.28)' : 'rgba(5,150,105,0.22)';
+          ctx.lineWidth = Math.max(8, s * 0.28);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+
+          ctx.strokeStyle = theme === 'dark' ? '#34d399' : '#059669';
+          ctx.lineWidth = Math.max(2.5, s * 0.1);
+          ctx.setLineDash([Math.max(3, s * 0.12), Math.max(3, s * 0.1)]);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Perpendicular green join bridge across the edge midpoint
+          const half = Math.max(4, s * 0.17);
+          ctx.lineWidth = Math.max(2.5, s * 0.1);
+          ctx.beginPath();
+          if (horiz) {
+            ctx.moveTo(mx, my - half);
+            ctx.lineTo(mx, my + half);
+          } else {
+            ctx.moveTo(mx - half, my);
+            ctx.lineTo(mx + half, my);
+          }
+          ctx.stroke();
+        }
+      }
+      // 3. Focus vertices (Bricky / Loopy / Watchtower corners)
+      for (const v of wt.focusVertices) {
+        const vx = pad + v.x * s;
+        const vy = pad + v.y * s;
+        const r = Math.max(6, s * 0.22);
+        ctx.fillStyle = theme === 'dark' ? 'rgba(251,191,36,0.26)' : 'rgba(245,158,11,0.24)';
+        ctx.strokeStyle = theme === 'dark' ? '#fbbf24' : '#d97706';
+        ctx.lineWidth = Math.max(2, s * 0.07);
+        ctx.beginPath();
+        ctx.arc(vx, vy, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
     }
   }
 
@@ -2086,4 +2264,297 @@ export function edgeBadgeIcon(kind: 'gemini' | 'delta', size = 14): HTMLCanvasEl
     drawDeltaGlyph(ctx, mx, my, sq, '#fbf7ef');
   }
   return c;
+}
+
+export interface WalkthroughOverlay {
+  focusCells: readonly number[];
+  focusEdges: readonly {
+    edge: number;
+    role: 'wall' | 'join' | 'context' | 'assume-wall' | 'assume-join' | 'conflict';
+  }[];
+  focusVertices: readonly { x: number; y: number }[];
+  conflictCells?: readonly number[];
+  applied: boolean;
+}
+
+function makeHiDpiCanvas(w: number, h = w, cls = 'tip-clue-canvas'): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } {
+  const c = document.createElement('canvas');
+  c.className = cls;
+  const dpr = window.devicePixelRatio || 1;
+  c.width = Math.round(w * dpr);
+  c.height = Math.round(h * dpr);
+  c.style.width = `${w}px`;
+  c.style.height = `${h}px`;
+  const ctx = c.getContext('2d')!;
+  ctx.setTransform(c.width / w, 0, 0, c.height / h, 0, 0);
+  return { canvas: c, ctx };
+}
+
+/** Authentic Rose Window vector glyph (matches Board.roseTile). */
+export function roseSymbolIcon(symbol: number, size = 24): HTMLCanvasElement {
+  const { canvas, ctx } = makeHiDpiCanvas(size);
+  const cx = size / 2;
+  const cy = size / 2;
+  const r = size * 0.34;
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  if (symbol === 0) {
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  } else if (symbol === 1) {
+    ctx.moveTo(cx, cy - r * 1.02);
+    ctx.lineTo(cx + r * 1.06, cy + r * 0.82);
+    ctx.lineTo(cx - r * 1.06, cy + r * 0.82);
+    ctx.closePath();
+  } else if (symbol === 2) {
+    const hr = r * 0.88;
+    ctx.rect(cx - hr, cy - hr, hr * 2, hr * 2);
+  } else if (symbol === 3) {
+    const outer = r * 1.12;
+    const inner = r * 0.48;
+    for (let i = 0; i < 10; i++) {
+      const rad = i % 2 === 0 ? outer : inner;
+      const ang = -Math.PI / 2 + (i * Math.PI) / 5;
+      const px = cx + Math.cos(ang) * rad;
+      const py = cy + Math.sin(ang) * rad + r * 0.05;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  } else {
+    const dr = r * 1.08;
+    ctx.moveTo(cx, cy - dr);
+    ctx.lineTo(cx + dr * 0.86, cy);
+    ctx.lineTo(cx, cy + dr);
+    ctx.lineTo(cx - dr * 0.86, cy);
+    ctx.closePath();
+  }
+  ctx.strokeStyle = '#fbf7ef';
+  ctx.lineWidth = Math.max(2.6, size * 0.14);
+  ctx.stroke();
+  ctx.strokeStyle = '#191512';
+  ctx.lineWidth = Math.max(1.5, size * 0.075);
+  ctx.stroke();
+  return canvas;
+}
+
+/** Authentic Compass clue icon (diagonal X dividing N/E/S/W counts, matches Board.compassTile). */
+export function compassIcon(up: number, right: number, down: number, left: number, size = 30): HTMLCanvasElement {
+  const { canvas, ctx } = makeHiDpiCanvas(size);
+  const cx = size / 2;
+  const cy = size / 2;
+  const arm = size * 0.3;
+  const off = size * 0.28;
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = 'rgba(255,255,255,0.72)';
+  ctx.lineWidth = Math.max(2.4, size * 0.09);
+  ctx.beginPath();
+  ctx.moveTo(cx - arm, cy - arm);
+  ctx.lineTo(cx + arm, cy + arm);
+  ctx.moveTo(cx + arm, cy - arm);
+  ctx.lineTo(cx - arm, cy + arm);
+  ctx.stroke();
+  ctx.strokeStyle = '#191512';
+  ctx.lineWidth = Math.max(1.3, size * 0.048);
+  ctx.beginPath();
+  ctx.moveTo(cx - arm, cy - arm);
+  ctx.lineTo(cx + arm, cy + arm);
+  ctx.moveTo(cx + arm, cy - arm);
+  ctx.lineTo(cx - arm, cy + arm);
+  ctx.stroke();
+
+  if (up < 0 && right < 0 && down < 0 && left < 0) {
+    ctx.fillStyle = '#191512';
+    ctx.beginPath();
+    ctx.arc(cx, cy, Math.max(1.8, size * 0.065), 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+    ctx.lineWidth = 2.2;
+    ctx.fillStyle = '#191512';
+    ctx.font = `700 ${Math.max(8, Math.round(size * 0.26))}px ${CLUE_FONT}`;
+    const put = (val: number, px: number, py: number) => {
+      if (val < 0) return;
+      const t = String(val);
+      ctx.strokeText(t, px, py);
+      ctx.fillText(t, px, py);
+    };
+    put(up, cx, cy - off + 0.5);
+    put(down, cx, cy + off + 0.5);
+    put(left, cx - off, cy + 0.5);
+    put(right, cx + off, cy + 0.5);
+  }
+  return canvas;
+}
+
+/** Authentic rotatable Fence Shape diamond clue (matches Board.fenceDiamond). */
+export function fenceDiamondIcon(sides: number, size = 28): HTMLCanvasElement {
+  const { canvas, ctx } = makeHiDpiCanvas(size);
+  const cx = size / 2;
+  const cy = size / 2;
+  const r = size * 0.34;
+  const flags = FENCE_DIAMOND_SIDES[canonicalFenceSides(sides)] ?? FENCE_DIAMOND_SIDES[0];
+  const T: [number, number] = [cx, cy - r];
+  const R: [number, number] = [cx + r, cy];
+  const B: [number, number] = [cx, cy + r];
+  const L: [number, number] = [cx - r, cy];
+  const segs: readonly [readonly [number, number], readonly [number, number]][] = [[T, L], [T, R], [L, B], [R, B]];
+
+  ctx.lineCap = 'butt';
+  ctx.setLineDash([2, 2]);
+  ctx.strokeStyle = 'rgba(70,55,45,0.45)';
+  ctx.lineWidth = Math.max(1.0, size * 0.04);
+  ctx.beginPath();
+  for (let i = 0; i < 4; i++) {
+    if (flags[i]) continue;
+    ctx.moveTo(segs[i][0][0], segs[i][0][1]);
+    ctx.lineTo(segs[i][1][0], segs[i][1][1]);
+  }
+  ctx.stroke();
+
+  ctx.setLineDash([]);
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = '#191512';
+  ctx.lineWidth = Math.max(2.1, size * 0.085);
+  ctx.beginPath();
+  for (let i = 0; i < 4; i++) {
+    if (!flags[i]) continue;
+    ctx.moveTo(segs[i][0][0], segs[i][0][1]);
+    ctx.lineTo(segs[i][1][0], segs[i][1][1]);
+  }
+  ctx.stroke();
+
+  ctx.fillStyle = '#191512';
+  ctx.beginPath();
+  ctx.arc(cx, cy, Math.max(1.8, size * 0.08), 0, Math.PI * 2);
+  ctx.fill();
+  return canvas;
+}
+
+/** Authentic fixed Palisade tile clue (matches Board.palisadeTile). */
+export function palisadeIcon(sides: number, size = 26): HTMLCanvasElement {
+  const { canvas, ctx } = makeHiDpiCanvas(size);
+  const half = size * 0.28;
+  const cx = size / 2;
+  const cy = size / 2;
+  ctx.lineCap = 'square';
+  ctx.strokeStyle = 'rgba(70,55,45,0.45)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(cx - half, cy - half, half * 2, half * 2);
+  const corners: [number, number][] = [
+    [cx - half, cy - half],
+    [cx + half, cy - half],
+    [cx + half, cy + half],
+    [cx - half, cy + half],
+  ];
+  ctx.strokeStyle = '#191512';
+  ctx.lineWidth = Math.max(2.2, size * 0.095);
+  ctx.beginPath();
+  for (let dir = 0; dir < 4; dir++) {
+    if (!((sides >> dir) & 1)) continue;
+    const [ax, ay] = corners[dir];
+    const [bx, by] = corners[(dir + 1) % 4];
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(bx, by);
+  }
+  ctx.stroke();
+  return canvas;
+}
+
+/** Authentic Inequality border badge (white circle + chevron opening toward larger side). */
+export function inequalityBadgeIcon(dir: 'left' | 'right' | 'up' | 'down', size = 16): HTMLCanvasElement {
+  const { canvas, ctx } = makeHiDpiCanvas(size, size, 'tip-edge-canvas');
+  const mx = size / 2;
+  const my = size / 2;
+  const r = size * 0.42;
+  ctx.fillStyle = '#fbf7ef';
+  ctx.strokeStyle = '#2b2420';
+  ctx.lineWidth = 1.3;
+  ctx.beginPath();
+  ctx.arc(mx, my, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.strokeStyle = '#191512';
+  ctx.lineWidth = Math.max(1.4, r * 0.24);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  const ha = r * 0.36;
+  const hc = r * 0.44;
+  ctx.beginPath();
+  if (dir === 'left' || dir === 'right') {
+    const toward = dir === 'left' ? -1 : 1;
+    ctx.moveTo(mx + toward * ha, my - hc);
+    ctx.lineTo(mx - toward * ha, my);
+    ctx.lineTo(mx + toward * ha, my + hc);
+  } else {
+    const toward = dir === 'up' ? -1 : 1;
+    ctx.moveTo(mx - hc, my + toward * ha);
+    ctx.lineTo(mx, my - toward * ha);
+    ctx.lineTo(mx + hc, my + toward * ha);
+  }
+  ctx.stroke();
+  return canvas;
+}
+
+/** Authentic Difference border badge (white diamond + integer value). */
+export function differenceBadgeIcon(value: number, size = 18): HTMLCanvasElement {
+  const { canvas, ctx } = makeHiDpiCanvas(size, size, 'tip-edge-canvas');
+  const mx = size / 2;
+  const my = size / 2;
+  const dr = size * 0.44;
+  ctx.fillStyle = '#fbf7ef';
+  ctx.strokeStyle = '#2b2420';
+  ctx.lineWidth = 1.3;
+  ctx.beginPath();
+  ctx.moveTo(mx, my - dr);
+  ctx.lineTo(mx + dr, my);
+  ctx.lineTo(mx, my + dr);
+  ctx.lineTo(mx - dr, my);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  const text = String(value);
+  ctx.fillStyle = '#191512';
+  ctx.font = `700 ${Math.max(8, Math.round(dr * (text.length > 1 ? 0.82 : 1.08)))}px ${CLUE_FONT}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, mx, my + dr * 0.06);
+  return canvas;
+}
+
+/** Authentic Watchtower vertex badge (white circle + dice dots). */
+export function watchtowerBadgeIcon(count: number, size = 22): HTMLCanvasElement {
+  const { canvas, ctx } = makeHiDpiCanvas(size, size, 'tip-vertex-canvas');
+  const cx = size / 2;
+  const cy = size / 2;
+  const r = size * 0.43;
+  ctx.fillStyle = '#fbf7ef';
+  ctx.strokeStyle = '#2b2420';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  const dots = WATCHTOWER_DOTS[count];
+  ctx.fillStyle = '#191512';
+  if (dots) {
+    const dotR = Math.max(1.3, r * 0.19);
+    for (const [dx, dy] of dots) {
+      ctx.beginPath();
+      ctx.arc(cx + dx * r, cy + dy * r, dotR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    ctx.font = `700 ${Math.round(r * 1.35)}px ${CLUE_FONT}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(count), cx, cy + r * 0.06);
+  }
+  return canvas;
 }

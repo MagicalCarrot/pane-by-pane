@@ -27,98 +27,211 @@ export function fencePatternKey(sides: number): string {
   return canonical(p);
 }
 
+function popcount4(x: number): number {
+  return ((x & 1) ? 1 : 0) + ((x & 2) ? 1 : 0) + ((x & 4) ? 1 : 0) + ((x & 8) ? 1 : 0);
+}
+
+interface PreparedFence {
+  cell: number;
+  wallCount: number;
+  e0: number;
+  e1: number;
+  e2: number;
+  e3: number;
+  n0: number;
+  n1: number;
+  n2: number;
+  n3: number;
+  rots: number[];
+}
+
 /** Original Glimmith fence clues compare the cross up to rotation/reflection. */
 export class FenceShapeRule implements Rule {
   readonly kind = 'fenceShape';
-  private readonly clues: { cell: number; sides: number; rots: number[] }[];
-  /** Lazily precomputed per-grid edge tuples and frame-compatible rotations. */
+  private readonly clues: { cell: number; sides: number; wallCount: number; rots: number[] }[];
   private preparedGrid: Grid | null = null;
-  private prepared: { e0: number; e1: number; e2: number; e3: number; rots: number[] }[] = [];
+  private prepared: PreparedFence[] = [];
+  private adjDeadEnds: [number, number, number][] = []; // [edge, c1, c2] for adjacent 3-side fences
+  private conflictRules: Rule[] = [];
 
   constructor(clues: FenceShapeClue[]) {
-    this.clues = clues.map((c) => ({ cell: c.cell, sides: c.sides, rots: fenceRotations(c.sides) }));
+    this.clues = clues.map((c) => ({
+      cell: c.cell,
+      sides: c.sides,
+      wallCount: popcount4(c.sides & 15),
+      rots: fenceRotations(c.sides),
+    }));
+  }
+
+  setConflictRules(rules: Rule[]): void {
+    this.conflictRules = rules.filter((r) => r.mergeConflict !== undefined && r !== this);
+  }
+
+  private hasMergeConflict(state: State, A: Comp, B: Comp): boolean {
+    if (state.mergeConflict(A, B)) return true;
+    for (let i = 0; i < this.conflictRules.length; i++) {
+      if (this.conflictRules[i].mergeConflict!(state, A, B)) return true;
+    }
+    return false;
   }
 
   private ensurePrepared(g: Grid): void {
     if (this.preparedGrid === g) return;
     this.preparedGrid = g;
-    this.prepared = this.clues.map((c) => {
+    const byCell = new Map<number, number>();
+    this.prepared = this.clues.map((c, idx) => {
+      byCell.set(c.cell, idx);
       const edges = [-1, -1, -1, -1];
+      const nbs = [-1, -1, -1, -1];
       let frameMask = 0;
       for (let dir = 0; dir < 4; dir++) {
         const n = neighbourInDirection(g, c.cell, dir);
+        nbs[dir] = n;
         if (n < 0) frameMask |= 1 << dir;
         else edges[dir] = edgeBetween(g, c.cell, n);
       }
       const rots = c.rots.filter((r) => (r & frameMask) === frameMask);
-      return { e0: edges[0], e1: edges[1], e2: edges[2], e3: edges[3], rots };
+      return {
+        cell: c.cell,
+        wallCount: c.wallCount,
+        e0: edges[0],
+        e1: edges[1],
+        e2: edges[2],
+        e3: edges[3],
+        n0: nbs[0],
+        n1: nbs[1],
+        n2: nbs[2],
+        n3: nbs[3],
+        rots,
+      };
     });
+    this.adjDeadEnds = [];
+    for (let i = 0; i < this.prepared.length; i++) {
+      const f = this.prepared[i];
+      if (f.wallCount !== 3) continue;
+      for (const [e, n] of [[f.e1, f.n1], [f.e2, f.n2]] as const) {
+        if (e < 0 || n < 0) continue;
+        const j = byCell.get(n);
+        if (j !== undefined && this.prepared[j].wallCount === 3) {
+          this.adjDeadEnds.push([e, f.cell, n]);
+        }
+      }
+    }
   }
 
   init(state: State, out: Deduction[]): boolean {
     this.ensurePrepared(state.grid);
+    for (let i = 0; i < this.prepared.length; i++) {
+      const c = this.prepared[i];
+      const openSides = 4 - c.wallCount;
+      const minArea = 1 + openSides;
+      const maxArea = c.wallCount === 4 ? 1 : state.comp(c.cell).hi;
+      if (!state.narrow(state.comp(c.cell), minArea, maxArea)) return false;
+    }
     return this.propagate(state, out);
   }
 
   propagate(state: State, out: Deduction[]): boolean {
     this.ensurePrepared(state.grid);
     const edge = state.edge;
+    const compOf = state.compOf;
+    const compById = state.compById;
     const prep = this.prepared;
+
+    for (let i = 0; i < this.adjDeadEnds.length; i++) {
+      const [e, c1, c2] = this.adjDeadEnds[i];
+      if (edge[e] === UNKNOWN) {
+        const k1 = compById[compOf[c1]]!;
+        const k2 = compById[compOf[c2]]!;
+        if (k1.lo >= 3 || k2.lo >= 3) out.push({ edge: e, value: WALL, technique: 'fence-deadend', tier: 2 });
+      }
+    }
+
     for (let ci = 0; ci < prep.length; ci++) {
       const c = prep[ci];
       let knownWall = 0;
       let knownJoin = 0;
-      const e0 = c.e0;
-      const e1 = c.e1;
-      const e2 = c.e2;
-      const e3 = c.e3;
-      if (e0 >= 0) {
-        const v = edge[e0];
-        if (v === WALL) knownWall |= 1;
-        else if (v === JOIN) knownJoin |= 1;
+      const es = [c.e0, c.e1, c.e2, c.e3];
+      const nbs = [c.n0, c.n1, c.n2, c.n3];
+      for (let d = 0; d < 4; d++) {
+        const e = es[d];
+        if (e >= 0) {
+          const v = edge[e];
+          if (v === WALL) knownWall |= 1 << d;
+          else if (v === JOIN) knownJoin |= 1 << d;
+        }
       }
-      if (e1 >= 0) {
-        const v = edge[e1];
-        if (v === WALL) knownWall |= 2;
-        else if (v === JOIN) knownJoin |= 2;
+
+      const comp = compById[compOf[c.cell]]!;
+      const nbComps: (Comp | null)[] = [null, null, null, null];
+      for (let d = 0; d < 4; d++) {
+        if (nbs[d] >= 0) nbComps[d] = compById[compOf[nbs[d]]]!;
       }
-      if (e2 >= 0) {
-        const v = edge[e2];
-        if (v === WALL) knownWall |= 4;
-        else if (v === JOIN) knownJoin |= 4;
-      }
-      if (e3 >= 0) {
-        const v = edge[e3];
-        if (v === WALL) knownWall |= 8;
-        else if (v === JOIN) knownJoin |= 8;
-      }
+
+      let edgeOnlyWall = 15;
+      let edgeOnlyJoin = 15;
+      let edgeOnlyValid = 0;
+
       let wallAll = 15;
       let joinAll = 15;
       let valid = 0;
       const rots = c.rots;
+
       for (let ri = 0; ri < rots.length; ri++) {
         const r = rots[ri];
         if ((r & knownWall) !== knownWall || (r & knownJoin) !== 0) continue;
+        edgeOnlyValid++;
+        edgeOnlyWall &= r;
+        edgeOnlyJoin &= ~r & 15;
+
+        // Component-aware pruning (`fence-comp`, tier 2):
+        let compOk = true;
+        let extraCells = 0;
+        const openComps: Comp[] = [];
+        for (let d = 0; d < 4; d++) {
+          const nc = nbComps[d];
+          if (!nc) continue;
+          const isWall = (r >> d) & 1;
+          if (isWall) {
+            if (nc === comp) { compOk = false; break; }
+          } else if (nc !== comp) {
+            if (this.hasMergeConflict(state, comp, nc)) { compOk = false; break; }
+            if (!openComps.includes(nc)) {
+              // Ensure no other direction in `r` puts a WALL against the same component `nc`!
+              for (let d2 = 0; d2 < 4; d2++) {
+                if (nbComps[d2] === nc && ((r >> d2) & 1)) { compOk = false; break; }
+              }
+              if (!compOk) break;
+              // Ensure pairwise compatibility among open-side components
+              for (let oi = 0; oi < openComps.length; oi++) {
+                if (this.hasMergeConflict(state, openComps[oi], nc)) { compOk = false; break; }
+              }
+              if (!compOk) break;
+              openComps.push(nc);
+              extraCells += nc.cells.length;
+            }
+          }
+        }
+        if (!compOk) continue;
+        if (comp.cells.length + extraCells > comp.hi) continue;
+
         valid++;
         wallAll &= r;
         joinAll &= ~r & 15;
       }
-      if (valid === 0) return false;
-      if (e0 >= 0 && edge[e0] === UNKNOWN) {
-        if (wallAll & 1) out.push({ edge: e0, value: WALL, technique: 'palisade', tier: 1 });
-        else if (joinAll & 1) out.push({ edge: e0, value: JOIN, technique: 'palisade', tier: 1 });
-      }
-      if (e1 >= 0 && edge[e1] === UNKNOWN) {
-        if (wallAll & 2) out.push({ edge: e1, value: WALL, technique: 'palisade', tier: 1 });
-        else if (joinAll & 2) out.push({ edge: e1, value: JOIN, technique: 'palisade', tier: 1 });
-      }
-      if (e2 >= 0 && edge[e2] === UNKNOWN) {
-        if (wallAll & 4) out.push({ edge: e2, value: WALL, technique: 'palisade', tier: 1 });
-        else if (joinAll & 4) out.push({ edge: e2, value: JOIN, technique: 'palisade', tier: 1 });
-      }
-      if (e3 >= 0 && edge[e3] === UNKNOWN) {
-        if (wallAll & 8) out.push({ edge: e3, value: WALL, technique: 'palisade', tier: 1 });
-        else if (joinAll & 8) out.push({ edge: e3, value: JOIN, technique: 'palisade', tier: 1 });
+
+      if (valid === 0 || edgeOnlyValid === 0) return false;
+      for (let d = 0; d < 4; d++) {
+        const e = es[d];
+        if (e < 0 || edge[e] !== UNKNOWN) continue;
+        const bit = 1 << d;
+        if (wallAll & bit) {
+          const fromEdgeOnly = (edgeOnlyWall & bit) !== 0;
+          out.push({ edge: e, value: WALL, technique: fromEdgeOnly ? 'palisade' : 'fence-comp', tier: fromEdgeOnly ? 1 : 2 });
+        } else if (joinAll & bit) {
+          const fromEdgeOnly = (edgeOnlyJoin & bit) !== 0;
+          out.push({ edge: e, value: JOIN, technique: fromEdgeOnly ? 'palisade' : 'fence-comp', tier: fromEdgeOnly ? 1 : 2 });
+        }
       }
     }
     return true;
@@ -164,9 +277,22 @@ export class CompassRule implements Rule {
   private seenStamp: Int32Array = new Int32Array(0);
   private stamp = 0;
   private stack: number[] = [];
+  private conflictRules: Rule[] = [];
 
   constructor(clues: CompassClue[]) {
     this.clues = clues;
+  }
+
+  setConflictRules(rules: Rule[]): void {
+    this.conflictRules = rules.filter((r) => r.mergeConflict !== undefined && r !== this);
+  }
+
+  private hasMergeConflict(state: State, A: Comp, B: Comp): boolean {
+    if (state.mergeConflict(A, B)) return true;
+    for (let i = 0; i < this.conflictRules.length; i++) {
+      if (this.conflictRules[i].mergeConflict!(state, A, B)) return true;
+    }
+    return false;
   }
 
   private ensurePrepared(g: Grid): void {
@@ -209,11 +335,13 @@ export class CompassRule implements Rule {
       const minH = (c.left > 0 ? c.left : 0) + (c.right > 0 ? c.right : 0);
       const minArea = 1 + (minV > minH ? minV : minH);
       let maxArea = comp.hi;
-      if (c.up === 0 && c.down === 0 && c.left >= 0 && c.right >= 0) {
+      if (c.up >= 0 && c.down >= 0 && c.left >= 0 && c.right >= 0) {
+        const sumMax = 1 + c.up + c.down + c.left + c.right;
+        if (sumMax < maxArea) maxArea = sumMax;
+      } else if (c.up === 0 && c.down === 0 && c.left >= 0 && c.right >= 0) {
         const exact = 1 + c.left + c.right;
         if (exact < maxArea) maxArea = exact;
-      }
-      if (c.left === 0 && c.right === 0 && c.up >= 0 && c.down >= 0) {
+      } else if (c.left === 0 && c.right === 0 && c.up >= 0 && c.down >= 0) {
         const exact = 1 + c.up + c.down;
         if (exact < maxArea) maxArea = exact;
       }
@@ -247,15 +375,39 @@ export class CompassRule implements Rule {
       const px = cell % w;
       const py = (cell - px) / w;
       if (py < cy) {
-        if (c.up >= 0 && ++u > c.up) return true;
+        if (c.up >= 0 && (cy - py > c.up || ++u > c.up)) return true;
       } else if (py > cy) {
-        if (c.down >= 0 && ++d > c.down) return true;
+        if (c.down >= 0 && (py - cy > c.down || ++d > c.down)) return true;
       }
       if (px < cx) {
-        if (c.left >= 0 && ++l > c.left) return true;
+        if (c.left >= 0 && (cx - px > c.left || ++l > c.left)) return true;
       } else if (px > cx) {
-        if (c.right >= 0 && ++r > c.right) return true;
+        if (c.right >= 0 && (px - cx > c.right || ++r > c.right)) return true;
       }
+    }
+    return false;
+  }
+
+  private cluesShareConflict(a: PreparedCompass, b: PreparedCompass): boolean {
+    if (a.x < b.x) {
+      if (a.right >= 0 && b.right >= 0 && a.right < b.right + 1) return true;
+      if (a.left >= 0 && b.left >= 0 && b.left < a.left + 1) return true;
+    } else if (a.x > b.x) {
+      if (b.right >= 0 && a.right >= 0 && b.right < a.right + 1) return true;
+      if (b.left >= 0 && a.left >= 0 && a.left < b.left + 1) return true;
+    } else {
+      if (a.right >= 0 && b.right >= 0 && a.right !== b.right) return true;
+      if (a.left >= 0 && b.left >= 0 && a.left !== b.left) return true;
+    }
+    if (a.y < b.y) {
+      if (a.down >= 0 && b.down >= 0 && a.down < b.down + 1) return true;
+      if (a.up >= 0 && b.up >= 0 && b.up < a.up + 1) return true;
+    } else if (a.y > b.y) {
+      if (b.down >= 0 && a.down >= 0 && b.down < a.down + 1) return true;
+      if (b.up >= 0 && a.up >= 0 && a.up < b.up + 1) return true;
+    } else {
+      if (a.down >= 0 && b.down >= 0 && a.down !== b.down) return true;
+      if (a.up >= 0 && b.up >= 0 && a.up !== b.up) return true;
     }
     return false;
   }
@@ -265,12 +417,15 @@ export class CompassRule implements Rule {
     this.ensurePrepared(g);
     const clueAtCell = this.clueAtCell;
     const w = g.w;
-    const checkCells = (owner: Comp, other: Comp): boolean => {
+    const cluesA: PreparedCompass[] = [];
+    const cluesB: PreparedCompass[] = [];
+    const checkCells = (owner: Comp, other: Comp, listOut: PreparedCompass[]): boolean => {
       const cells = owner.cells;
       for (let i = 0; i < cells.length; i++) {
         const idx = clueAtCell[cells[i]];
         if (idx < 0) continue;
         const c = this.prepared[idx];
+        listOut.push(c);
         let u = 0;
         let d = 0;
         let l = 0;
@@ -281,10 +436,10 @@ export class CompassRule implements Rule {
           const cell = cells[j];
           const px = cell % w;
           const py = (cell - px) / w;
-          if (py < cy) u++;
-          else if (py > cy) d++;
-          if (px < cx) l++;
-          else if (px > cx) r++;
+          if (py < cy) { if (c.up >= 0 && cy - py > c.up) return true; u++; }
+          else if (py > cy) { if (c.down >= 0 && py - cy > c.down) return true; d++; }
+          if (px < cx) { if (c.left >= 0 && cx - px > c.left) return true; l++; }
+          else if (px > cx) { if (c.right >= 0 && px - cx > c.right) return true; r++; }
         }
         if ((c.up >= 0 && u > c.up) || (c.down >= 0 && d > c.down) || (c.left >= 0 && l > c.left) || (c.right >= 0 && r > c.right)) {
           return true;
@@ -293,7 +448,82 @@ export class CompassRule implements Rule {
       }
       return false;
     };
-    return checkCells(A, B) || checkCells(B, A);
+    if (checkCells(A, B, cluesA) || checkCells(B, A, cluesB)) return true;
+    for (let i = 0; i < cluesA.length; i++) {
+      for (let j = 0; j < cluesB.length; j++) {
+        if (this.cluesShareConflict(cluesA[i], cluesB[j])) return true;
+      }
+    }
+    return false;
+  }
+
+  private reachableDirs(
+    state: State,
+    comp: Comp,
+    c: PreparedCompass,
+    curUp: number,
+    curDown: number,
+    curLeft: number,
+    curRight: number,
+    blockedEdge: number,
+    stopEarly: boolean,
+    needUp: number,
+    needDown: number,
+    needLeft: number,
+    needRight: number,
+  ): { rUp: number; rDown: number; rLeft: number; rRight: number } {
+    const g = state.grid;
+    const w = g.w;
+    const edge = state.edge;
+    const compOf = state.compOf;
+    const compById = state.compById;
+    const cx = c.x;
+    const cy = c.y;
+    if (this.stamp >= 0x7fffffff) {
+      this.seenStamp.fill(0);
+      this.stamp = 0;
+    }
+    const st = ++this.stamp;
+    const seen = this.seenStamp;
+    const stack = this.stack;
+    stack.length = 0;
+    seen[comp.id] = st;
+    for (let i = 0; i < comp.cells.length; i++) stack.push(comp.cells[i]);
+    let rUp = 0;
+    let rDown = 0;
+    let rLeft = 0;
+    let rRight = 0;
+    while (stack.length) {
+      const cur = stack.pop()!;
+      const es = g.adjEdge[cur];
+      for (let i = 0; i < es.length; i++) {
+        const e = es[i];
+        if (e === blockedEdge || edge[e] === WALL) continue;
+        const n = otherCell(g, e, cur);
+        const oid = compOf[n];
+        if (seen[oid] === st) continue;
+        seen[oid] = st;
+        const oc = compById[oid]!;
+        if (this.hasMergeConflict(state, comp, oc)) continue;
+        if (this.exceedsWith(c, curUp, curDown, curLeft, curRight, oc, w)) continue;
+        const oCells = oc.cells;
+        for (let j = 0; j < oCells.length; j++) {
+          const cell = oCells[j];
+          const px = cell % w;
+          const py = (cell - px) / w;
+          if (py < cy) rUp++;
+          else if (py > cy) rDown++;
+          if (px < cx) rLeft++;
+          else if (px > cx) rRight++;
+          stack.push(cell);
+        }
+        if (stopEarly && rUp >= needUp && rDown >= needDown && rLeft >= needLeft && rRight >= needRight) {
+          stack.length = 0;
+          break;
+        }
+      }
+    }
+    return { rUp, rDown, rLeft, rRight };
   }
 
   propagate(state: State, out: Deduction[]): boolean {
@@ -318,10 +548,10 @@ export class CompassRule implements Rule {
         const cell = compCells[i];
         const px = cell % w;
         const py = (cell - px) / w;
-        if (py < cy) curUp++;
-        else if (py > cy) curDown++;
-        if (px < cx) curLeft++;
-        else if (px > cx) curRight++;
+        if (py < cy) { if (c.up >= 0 && cy - py > c.up) return false; curUp++; }
+        else if (py > cy) { if (c.down >= 0 && py - cy > c.down) return false; curDown++; }
+        if (px < cx) { if (c.left >= 0 && cx - px > c.left) return false; curLeft++; }
+        else if (px > cx) { if (c.right >= 0 && px - cx > c.right) return false; curRight++; }
       }
       if (
         (c.up >= 0 && curUp > c.up) ||
@@ -351,8 +581,24 @@ export class CompassRule implements Rule {
       const needV = needUp + needDown;
       const needH = needLeft + needRight;
       const minTotal = compCells.length + (needV > needH ? needV : needH);
-      if (minTotal > comp.lo) {
-        if (!state.narrow(comp, minTotal, comp.hi)) return false;
+      let maxTotal = comp.hi;
+      if (c.up >= 0 && c.down >= 0 && c.left >= 0 && c.right >= 0) {
+        maxTotal = Math.min(maxTotal, 1 + c.up + c.down + c.left + c.right);
+      }
+      if (c.up === 0 && c.down === 0 && c.left >= 0 && c.right >= 0) {
+        maxTotal = Math.min(maxTotal, 1 + c.left + c.right);
+      }
+      if (c.left === 0 && c.right === 0 && c.up >= 0 && c.down >= 0) {
+        maxTotal = Math.min(maxTotal, 1 + c.up + c.down);
+      }
+      if (c.up >= 0 && c.down >= 0) {
+        maxTotal = Math.min(maxTotal, w + c.up + c.down);
+      }
+      if (c.left >= 0 && c.right >= 0) {
+        maxTotal = Math.min(maxTotal, g.h + c.left + c.right);
+      }
+      if (minTotal > comp.lo || maxTotal < comp.hi) {
+        if (!state.narrow(comp, Math.max(comp.lo, minTotal), maxTotal)) return false;
         comp = compById[comp.id]!;
       }
 
@@ -379,54 +625,60 @@ export class CompassRule implements Rule {
         }
       }
 
-      // Directional reachability: ensure enough compatible cells remain reachable in each needed direction.
+      // Directional reachability & forced bottleneck edges (`compass-reach`, tier 3).
       if (needUp > 0 || needDown > 0 || needLeft > 0 || needRight > 0) {
-        if (this.stamp >= 0x7fffffff) {
-          this.seenStamp.fill(0);
-          this.stamp = 0;
-        }
-        const st = ++this.stamp;
-        const seen = this.seenStamp;
-        const stack = this.stack;
-        stack.length = 0;
-        seen[comp.id] = st;
-        for (let i = 0; i < compCells.length; i++) stack.push(compCells[i]);
-        let rUp = 0;
-        let rDown = 0;
-        let rLeft = 0;
-        let rRight = 0;
-        while (stack.length) {
-          const cur = stack.pop()!;
-          const es = g.adjEdge[cur];
-          for (let i = 0; i < es.length; i++) {
-            const e = es[i];
-            if (edge[e] === WALL) continue;
-            const n = otherCell(g, e, cur);
-            const oid = compOf[n];
-            if (seen[oid] === st) continue;
-            seen[oid] = st;
-            const oc = compById[oid]!;
-            if (state.mergeConflict(comp, oc)) continue;
-            if (this.exceedsWith(c, curUp, curDown, curLeft, curRight, oc, w)) continue;
-            const oCells = oc.cells;
-            for (let j = 0; j < oCells.length; j++) {
-              const cell = oCells[j];
-              const px = cell % w;
-              const py = (cell - px) / w;
-              if (py < cy) rUp++;
-              else if (py > cy) rDown++;
-              if (px < cx) rLeft++;
-              else if (px > cx) rRight++;
-              stack.push(cell);
-            }
-            if (rUp >= needUp && rDown >= needDown && rLeft >= needLeft && rRight >= needRight) {
-              stack.length = 0;
-              break;
-            }
-          }
-        }
-        if (rUp < needUp || rDown < needDown || rLeft < needLeft || rRight < needRight) {
+        const fullReach = this.reachableDirs(
+          state, comp, c, curUp, curDown, curLeft, curRight, -1,
+          false, needUp, needDown, needLeft, needRight,
+        );
+        if (
+          fullReach.rUp < needUp ||
+          fullReach.rDown < needDown ||
+          fullReach.rLeft < needLeft ||
+          fullReach.rRight < needRight
+        ) {
           return false;
+        }
+        const tightUp = needUp > 0 && fullReach.rUp === needUp;
+        const tightDown = needDown > 0 && fullReach.rDown === needDown;
+        const tightLeft = needLeft > 0 && fullReach.rLeft === needLeft;
+        const tightRight = needRight > 0 && fullReach.rRight === needRight;
+        const open = state.openEdges(comp);
+        if (tightUp || tightDown || tightLeft || tightRight || open.length <= 10) {
+          for (let oi = 0; oi < open.length; oi++) {
+            const e = open[oi];
+            const a = g.edgeA[e];
+            const nbCell = compOf[a] === comp.id ? g.edgeB[e] : a;
+            const oc = compById[compOf[nbCell]]!;
+            if (this.hasMergeConflict(state, comp, oc) || this.exceedsWith(c, curUp, curDown, curLeft, curRight, oc, w)) continue;
+            let mustJoin = false;
+            if (tightUp || tightDown || tightLeft || tightRight) {
+              for (let j = 0; j < oc.cells.length; j++) {
+                const cell = oc.cells[j];
+                const px = cell % w;
+                const py = (cell - px) / w;
+                if ((tightUp && py < cy) || (tightDown && py > cy) || (tightLeft && px < cx) || (tightRight && px > cx)) {
+                  mustJoin = true;
+                  break;
+                }
+              }
+            }
+            if (!mustJoin && open.length <= 10) {
+              const rWithout = this.reachableDirs(
+                state, comp, c, curUp, curDown, curLeft, curRight, e,
+                true, needUp, needDown, needLeft, needRight,
+              );
+              if (
+                rWithout.rUp < needUp ||
+                rWithout.rDown < needDown ||
+                rWithout.rLeft < needLeft ||
+                rWithout.rRight < needRight
+              ) {
+                mustJoin = true;
+              }
+            }
+            if (mustJoin) out.push({ edge: e, value: JOIN, technique: 'compass-reach', tier: 3 });
+          }
         }
       }
     }

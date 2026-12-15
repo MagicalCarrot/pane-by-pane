@@ -1,6 +1,6 @@
 import type { Grid } from '../grid.ts';
 import { edgeBetween } from '../grid.ts';
-import { allPolyominoes, canonicalKey, isRectangleKey, regionKey, shapeSize, type ShapeKey } from '../shape.ts';
+import { allPolyominoes, canonicalKey, isRectangleKey, parseKey, regionKey, shapeSize, type ShapeKey } from '../shape.ts';
 import { WALL, type Comp, type State } from '../state.ts';
 import type { DeltaClue, GeminiClue, Labels, PolyominoClue, ShapeBankClue } from '../types.ts';
 import { JOIN, UNKNOWN } from '../state.ts';
@@ -10,6 +10,12 @@ import type { Deduction, RegionSizes, Rule } from './rule.ts';
 export class ShapeBankRule implements Rule {
   readonly kind = 'shapeBank';
   readonly bank: Set<ShapeKey>;
+  private readonly allowedBoxes: [number, number][];
+  private readonly maxMaxDim: number;
+  private readonly maxMinDim: number;
+  private readonly maxStraightRun: number;
+  private readonly forbids2x2: boolean;
+
   constructor(clues: ShapeBankClue[]) {
     // Several bank clues intersect.
     let bank: Set<ShapeKey> | null = null;
@@ -23,6 +29,60 @@ export class ShapeBankRule implements Rule {
       }
     }
     this.bank = bank ?? new Set<ShapeKey>();
+
+    let maxMaxDim = 0;
+    let maxMinDim = 0;
+    let maxStraightRun = 0;
+    let has2x2 = false;
+    const boxSeen = new Set<string>();
+    const boxes: [number, number][] = [];
+
+    for (const k of this.bank) {
+      const pts = parseKey(k);
+      let maxX = 0;
+      let maxY = 0;
+      const ptSet = new Set<string>();
+      for (const [x, y] of pts) {
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+        ptSet.add(`${x},${y}`);
+      }
+      const bw = Math.min(maxX + 1, maxY + 1);
+      const bh = Math.max(maxX + 1, maxY + 1);
+      if (bw > maxMinDim) maxMinDim = bw;
+      if (bh > maxMaxDim) maxMaxDim = bh;
+      const bkey = `${bw}x${bh}`;
+      if (!boxSeen.has(bkey)) {
+        boxSeen.add(bkey);
+        boxes.push([bw, bh]);
+      }
+
+      for (const [x, y] of pts) {
+        if (
+          !has2x2 &&
+          ptSet.has(`${x + 1},${y}`) &&
+          ptSet.has(`${x},${y + 1}`) &&
+          ptSet.has(`${x + 1},${y + 1}`)
+        ) {
+          has2x2 = true;
+        }
+        if (!ptSet.has(`${x - 1},${y}`)) {
+          let run = 1;
+          while (ptSet.has(`${x + run},${y}`)) run++;
+          if (run > maxStraightRun) maxStraightRun = run;
+        }
+        if (!ptSet.has(`${x},${y - 1}`)) {
+          let run = 1;
+          while (ptSet.has(`${x},${y + run}`)) run++;
+          if (run > maxStraightRun) maxStraightRun = run;
+        }
+      }
+    }
+    this.allowedBoxes = boxes;
+    this.maxMaxDim = maxMaxDim;
+    this.maxMinDim = maxMinDim;
+    this.maxStraightRun = maxStraightRun;
+    this.forbids2x2 = this.bank.size > 0 && !has2x2;
   }
 
   init(state: State): boolean {
@@ -30,7 +90,137 @@ export class ShapeBankRule implements Rule {
     return true;
   }
 
-  propagate(): boolean {
+  mergeConflict(state: State, A: Comp, B: Comp): boolean {
+    if (this.bank.size === 0) return false;
+    const w = state.grid.w;
+    let minX = Infinity;
+    let maxX = -1;
+    let minY = Infinity;
+    let maxY = -1;
+    const scan = (cells: number[]) => {
+      for (let i = 0; i < cells.length; i++) {
+        const c = cells[i];
+        const x = c % w;
+        const y = (c - x) / w;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    };
+    scan(A.cells);
+    scan(B.cells);
+    const sx = maxX - minX + 1;
+    const sy = maxY - minY + 1;
+    const uMin = sx < sy ? sx : sy;
+    const uMax = sx > sy ? sx : sy;
+    if (uMax > this.maxMaxDim || uMin > this.maxMinDim) return true;
+    for (let i = 0; i < this.allowedBoxes.length; i++) {
+      const [bw, bh] = this.allowedBoxes[i];
+      if (uMin <= bw && uMax <= bh) return false;
+    }
+    return true;
+  }
+
+  propagate(state: State, out: Deduction[]): boolean {
+    if (this.bank.size === 0) return true;
+    const g = state.grid;
+    const w = g.w;
+    const h = g.h;
+    const active = g.active;
+    const compOf = state.compOf;
+
+    // 1. Common geometry: if no bank shape contains a 2x2 solid block, any 3-in-2x2 forces walls to the 4th corner.
+    if (this.forbids2x2) {
+      for (let y = 0; y < h - 1; y++) {
+        for (let x = 0; x < w - 1; x++) {
+          const c00 = y * w + x;
+          const c10 = c00 + 1;
+          const c01 = c00 + w;
+          const c11 = c01 + 1;
+          if (!active[c00] || !active[c10] || !active[c01] || !active[c11]) continue;
+          const id0 = compOf[c00];
+          const id1 = compOf[c10];
+          const id2 = compOf[c01];
+          const id3 = compOf[c11];
+          if (id0 === id1 && id1 === id2 && id2 === id3) return false;
+          let target = -1;
+          let n1 = -1;
+          let n2 = -1;
+          if (id0 === id1 && id1 === id2) { target = c11; n1 = c10; n2 = c01; }
+          else if (id0 === id1 && id1 === id3) { target = c01; n1 = c00; n2 = c11; }
+          else if (id0 === id2 && id2 === id3) { target = c10; n1 = c00; n2 = c11; }
+          else if (id1 === id2 && id2 === id3) { target = c00; n1 = c10; n2 = c01; }
+          if (target >= 0) {
+            const e1 = edgeBetween(g, target, n1);
+            const e2 = edgeBetween(g, target, n2);
+            if (e1 >= 0 && state.edge[e1] === UNKNOWN) {
+              out.push({ edge: e1, value: WALL, technique: 'shape-bank-geom', tier: 2 });
+            }
+            if (e2 >= 0 && state.edge[e2] === UNKNOWN) {
+              out.push({ edge: e2, value: WALL, technique: 'shape-bank-geom', tier: 2 });
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Common geometry: cap end-caps of any straight run of length `maxStraightRun`.
+    const maxRun = this.maxStraightRun;
+    if (maxRun >= 1 && maxRun <= 6) {
+      for (const comp of state.comps.values()) {
+        if (comp.cells.length < maxRun) continue;
+        const cells = comp.cells;
+        const cid = comp.id;
+        for (let i = 0; i < cells.length; i++) {
+          const c = cells[i];
+          const x = c % w;
+          const y = (c - x) / w;
+          // Horizontal run ending at or starting at x..x+maxRun-1
+          if (x + maxRun <= w) {
+            let runOk = true;
+            for (let k = 1; k < maxRun; k++) {
+              if (!active[c + k] || compOf[c + k] !== cid) { runOk = false; break; }
+            }
+            if (runOk) {
+              if (x > 0 && active[c - 1]) {
+                const el = edgeBetween(g, c - 1, c);
+                if (el >= 0 && state.edge[el] === UNKNOWN) {
+                  out.push({ edge: el, value: WALL, technique: 'shape-bank-geom', tier: 2 });
+                }
+              }
+              if (x + maxRun < w && active[c + maxRun]) {
+                const er = edgeBetween(g, c + maxRun - 1, c + maxRun);
+                if (er >= 0 && state.edge[er] === UNKNOWN) {
+                  out.push({ edge: er, value: WALL, technique: 'shape-bank-geom', tier: 2 });
+                }
+              }
+            }
+          }
+          // Vertical run y..y+maxRun-1
+          if (y + maxRun <= h) {
+            let runOk = true;
+            for (let k = 1; k < maxRun; k++) {
+              if (!active[c + k * w] || compOf[c + k * w] !== cid) { runOk = false; break; }
+            }
+            if (runOk) {
+              if (y > 0 && active[c - w]) {
+                const eu = edgeBetween(g, c - w, c);
+                if (eu >= 0 && state.edge[eu] === UNKNOWN) {
+                  out.push({ edge: eu, value: WALL, technique: 'shape-bank-geom', tier: 2 });
+                }
+              }
+              if (y + maxRun < h && active[c + maxRun * w]) {
+                const ed = edgeBetween(g, c + (maxRun - 1) * w, c + maxRun * w);
+                if (ed >= 0 && state.edge[ed] === UNKNOWN) {
+                  out.push({ edge: ed, value: WALL, technique: 'shape-bank-geom', tier: 2 });
+                }
+              }
+            }
+          }
+        }
+      }
+    }
     return true;
   }
 
@@ -74,16 +264,21 @@ export class PolyominoRule implements Rule {
 export class PairShapeRule implements Rule {
   readonly kind: 'gemini' | 'delta';
   private edges: number[];
+  /** Optional delta marker edges passed to Gemini for transitive `A ~ B != C` conflict detection. */
+  private deltaEdges: number[] = [];
   /** Marked edges incident to each cell (for O(|cells|) placementConflict). */
   private edgesAtCell: number[][];
 
-  constructor(kind: 'gemini' | 'delta', clues: (GeminiClue | DeltaClue)[], grid: Grid) {
+  constructor(kind: 'gemini' | 'delta', clues: (GeminiClue | DeltaClue)[], grid: Grid, deltaClues?: DeltaClue[]) {
     this.kind = kind;
     this.edges = clues.map((c) => {
       const e = edgeBetween(grid, c.edge.a, c.edge.b);
       if (e < 0) throw new Error(`${kind} clue on non-adjacent cells ${c.edge.a},${c.edge.b}`);
       return e;
     });
+    if (kind === 'gemini' && deltaClues?.length) {
+      this.deltaEdges = deltaClues.map((c) => edgeBetween(grid, c.edge.a, c.edge.b)).filter((e) => e >= 0);
+    }
     this.edgesAtCell = Array.from({ length: grid.cells }, () => []);
     for (const e of this.edges) {
       this.edgesAtCell[grid.edgeA[e]].push(e);
@@ -96,6 +291,52 @@ export class PairShapeRule implements Rule {
     return true;
   }
 
+  mergeConflict(state: State, A: Comp, B: Comp): boolean {
+    const g = state.grid;
+    const compOf = state.compOf;
+    const edges = this.edges;
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i];
+      const ca = compOf[g.edgeA[e]];
+      const cb = compOf[g.edgeB[e]];
+      if ((ca === A.id && cb === B.id) || (ca === B.id && cb === A.id)) return true;
+    }
+    if (this.kind === 'gemini' && this.deltaEdges.length > 0) {
+      const gemAdj = new Map<number, number[]>();
+      const addG = (u: number, v: number) => {
+        let arr = gemAdj.get(u);
+        if (!arr) { arr = []; gemAdj.set(u, arr); }
+        arr.push(v);
+      };
+      for (let i = 0; i < edges.length; i++) {
+        const ca = compOf[g.edgeA[edges[i]]];
+        const cb = compOf[g.edgeB[edges[i]]];
+        addG(ca, cb);
+        addG(cb, ca);
+      }
+      const reachGemini = (start: number): Set<number> => {
+        const seen = new Set<number>([start]);
+        const stack = [start];
+        while (stack.length) {
+          const cur = stack.pop()!;
+          for (const nb of gemAdj.get(cur) ?? []) {
+            if (!seen.has(nb)) { seen.add(nb); stack.push(nb); }
+          }
+        }
+        return seen;
+      };
+      const eqA = reachGemini(A.id);
+      const eqB = reachGemini(B.id);
+      for (let i = 0; i < this.deltaEdges.length; i++) {
+        const e = this.deltaEdges[i];
+        const da = compOf[g.edgeA[e]];
+        const db = compOf[g.edgeB[e]];
+        if ((eqA.has(da) && eqB.has(db)) || (eqA.has(db) && eqB.has(da))) return true;
+      }
+    }
+    return false;
+  }
+
   propagate(state: State): boolean {
     const g = state.grid;
     const edgeA = g.edgeA;
@@ -104,6 +345,7 @@ export class PairShapeRule implements Rule {
     const compById = state.compById;
     const edges = this.edges;
     const isGemini = this.kind === 'gemini';
+    const maxTwinArea = Math.floor(g.activeCount / 2);
     for (let i = 0; i < edges.length; i++) {
       const e = edges[i];
       let A = compById[compOf[edgeA[e]]]!;
@@ -111,10 +353,16 @@ export class PairShapeRule implements Rule {
       if (A === B) return false;
       if (isGemini) {
         const lo = A.lo > B.lo ? A.lo : B.lo;
-        const hi = A.hi < B.hi ? A.hi : B.hi;
+        const hi = Math.min(A.hi, B.hi, maxTwinArea);
         if (!state.narrow(A, lo, hi) || !state.narrow(B, lo, hi)) return false;
         A = compById[A.id]!;
         B = compById[B.id]!;
+        if (A.lo === A.hi && A.lo <= 5 && A.shapes === null) {
+          const allowed = allPolyominoes(A.lo).filter((k) => !A.notShapes.has(k) && !B.notShapes.has(k));
+          if (!state.restrictShapes(A, allowed)) return false;
+          A = compById[A.id]!;
+          B = compById[B.id]!;
+        }
         if (A.notShapes.size > 0) for (const k of A.notShapes) if (!state.excludeShape(B, k)) return false;
         if (B.notShapes.size > 0) for (const k of B.notShapes) if (!state.excludeShape(A, k)) return false;
         A = compById[A.id]!;
@@ -184,6 +432,10 @@ export class PairShapeRule implements Rule {
  * excludes that shape; a candidate placement is rejected when a pinned
  * component outside it touches it (they will share a border).
  */
+const SMALL_1_TO_3: ShapeKey[] = [...allPolyominoes(1), ...allPolyominoes(2), ...allPolyominoes(3)];
+const KEY_O1: ShapeKey = allPolyominoes(1)[0];
+const KEY_I2: ShapeKey = allPolyominoes(2)[0];
+
 export class MingleRule implements Rule {
   readonly kind = 'mingle';
 
@@ -196,12 +448,30 @@ export class MingleRule implements Rule {
     return null;
   }
 
-  propagate(state: State): boolean {
+  propagate(state: State, out: Deduction[]): boolean {
     const g = state.grid;
     const edge = state.edge;
     const compOf = state.compOf;
     const compById = state.compById;
-    for (const comp of state.comps.values()) {
+    for (const rawComp of state.comps.values()) {
+      let comp = compById[rawComp.id]!;
+      // Exclude impossible small sizes encoded via notShapes even when shapes is null.
+      if (comp.lo === 1 && comp.notShapes.has(KEY_O1)) {
+        if (!state.narrow(comp, 2, comp.hi)) return false;
+        comp = compById[comp.id]!;
+      }
+      if (comp.lo === 2 && comp.notShapes.has(KEY_O1) && comp.notShapes.has(KEY_I2)) {
+        if (!state.narrow(comp, 3, comp.hi)) return false;
+        comp = compById[comp.id]!;
+      }
+      if (comp.shapes === null && comp.hi <= 3) {
+        const allowed = SMALL_1_TO_3.filter((k) => {
+          const sz = shapeSize(k);
+          return sz >= comp.lo && sz <= comp.hi && !comp.notShapes.has(k);
+        });
+        if (!state.restrictShapes(comp, allowed)) return false;
+        comp = compById[comp.id]!;
+      }
       const k = this.pinned(comp);
       if (k === null) continue;
       const cells = comp.cells;
@@ -210,9 +480,17 @@ export class MingleRule implements Rule {
         const es = g.adjEdge[c];
         const nbs = g.adj[c];
         for (let i = 0; i < es.length; i++) {
-          if (edge[es[i]] !== WALL) continue;
+          const e = es[i];
+          const ev = edge[e];
           const oid = compOf[nbs[i]];
-          if (oid !== comp.id && !state.excludeShape(compById[oid]!, k)) return false;
+          if (oid === comp.id) continue;
+          const nb = compById[oid]!;
+          if (ev === WALL) {
+            if (!state.excludeShape(nb, k)) return false;
+          } else if (ev === UNKNOWN && this.pinned(nb) === k) {
+            // Mingle: two touching components pinned to the same shape cannot stay separate.
+            out.push({ edge: e, value: JOIN, technique: 'mingle-merge', tier: 2 });
+          }
         }
       }
     }
@@ -250,40 +528,253 @@ export class MingleRule implements Rule {
   }
 }
 
+const shapeParityCache = new Map<ShapeKey, number>();
+function shapeParityDiff(k: ShapeKey): number {
+  let d = shapeParityCache.get(k);
+  if (d !== undefined) return d;
+  let bal = 0;
+  for (const [x, y] of parseKey(k)) bal += (x + y) & 1 ? -1 : 1;
+  d = Math.abs(bal);
+  shapeParityCache.set(k, d);
+  return d;
+}
+
+const gridParityCache = new WeakMap<Grid, number>();
+function boardParityDiff(g: Grid): number {
+  let d = gridParityCache.get(g);
+  if (d !== undefined) return d;
+  let bal = 0;
+  for (let c = 0; c < g.cells; c++) {
+    if (!g.active[c]) continue;
+    const x = c % g.w;
+    const y = (c - x) / g.w;
+    bal += (x + y) & 1 ? -1 : 1;
+  }
+  d = Math.abs(bal);
+  gridParityCache.set(g, d);
+  return d;
+}
+
 /**
  * Match: every region has the same shape, so every region has the same area.
- * Any component pinned to one shape pins them all, and the area bounds of all
- * components are one interval.
+ * Enforces divisor bounds (`match-divisor`), checkerboard parity quota
+ * (`match-parity`), and global shape-set intersection across all components.
  */
+function gcdInt(a: number, b: number): number {
+  let x = a;
+  let y = b;
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+const shapeSpanCache = new Map<ShapeKey, readonly [number, number]>();
+function shapeSpan(k: ShapeKey): readonly [number, number] {
+  let s = shapeSpanCache.get(k);
+  if (s !== undefined) return s;
+  let mx = 0;
+  let my = 0;
+  for (const [x, y] of parseKey(k)) {
+    if (x > mx) mx = x;
+    if (y > my) my = y;
+  }
+  const bw = Math.min(mx + 1, my + 1);
+  const bh = Math.max(mx + 1, my + 1);
+  s = [bw, bh];
+  shapeSpanCache.set(k, s);
+  return s;
+}
+
 export class MatchRule implements Rule {
   readonly kind = 'match';
+  private exactSize: number | null = null;
+  private cachedOwner = -1;
+  private cachedVersion = -1;
+  private cachedLo = 1;
+  private cachedHi = 999;
+  private cachedSingle: ShapeKey | null = null;
 
   init(): boolean {
     return true;
   }
 
+  /** Dynamic exact region size once Match narrows all regions to a single area. */
+  currentExactSize(): number | null {
+    return this.exactSize;
+  }
+
   propagate(state: State): boolean {
+    const g = state.grid;
+    const total = g.activeCount;
+    const bDiff = boardParityDiff(g);
     let lo = 1;
-    let hi = Infinity;
-    let pinned: ShapeKey | null = null;
+    let hi = total;
+    let reqMinDim = 1;
+    let reqMaxDim = 1;
+    let commonShapes: Set<ShapeKey> | null = null;
+    const commonNot = new Set<ShapeKey>();
+
     for (const comp of state.comps.values()) {
       if (comp.lo > lo) lo = comp.lo;
       if (comp.hi < hi) hi = comp.hi;
-      if (comp.shapes?.size === 1) for (const k of comp.shapes) pinned = k;
+      if (comp.cells.length > 1) {
+        let minX = Infinity, maxX = -1, minY = Infinity, maxY = -1;
+        for (let i = 0; i < comp.cells.length; i++) {
+          const c = comp.cells[i];
+          const x = c % g.w;
+          const y = (c - x) / g.w;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+        const cw = Math.min(maxX - minX + 1, maxY - minY + 1);
+        const ch = Math.max(maxX - minX + 1, maxY - minY + 1);
+        if (cw > reqMinDim) reqMinDim = cw;
+        if (ch > reqMaxDim) reqMaxDim = ch;
+      }
+      for (const k of comp.notShapes) commonNot.add(k);
+      if (state.isClosed(comp)) {
+        const ck = state.shapeOf(comp);
+        if (commonNot.has(ck)) return false;
+        if (commonShapes === null) {
+          commonShapes = new Set([ck]);
+        } else if (!commonShapes.has(ck)) {
+          return false;
+        } else if (commonShapes.size > 1) {
+          commonShapes = new Set([ck]);
+        }
+      } else if (comp.shapes) {
+        if (commonShapes === null) {
+          commonShapes = new Set(comp.shapes);
+        } else {
+          for (const k of [...commonShapes]) if (!comp.shapes.has(k)) commonShapes.delete(k);
+          if (commonShapes.size === 0) return false;
+        }
+      }
     }
+
+    // Compute GCD of all maximal non-WALL pockets: universal Match size must divide every pocket.
+    let pocketGcd = total;
+    if (pocketGcd > 1) {
+      const seen = new Uint8Array(g.cells);
+      const q: number[] = [];
+      for (let s = 0; s < g.cells; s++) {
+        if (!g.active[s] || seen[s]) continue;
+        seen[s] = 1;
+        q.length = 0;
+        q.push(s);
+        for (let head = 0; head < q.length; head++) {
+          const c = q[head];
+          const es = g.adjEdge[c];
+          for (let j = 0; j < es.length; j++) {
+            const e = es[j];
+            if (state.edge[e] === WALL) continue;
+            const o = g.adj[c][j];
+            if (!seen[o]) { seen[o] = 1; q.push(o); }
+          }
+        }
+        pocketGcd = gcdInt(pocketGcd, q.length);
+      }
+    }
+
+    // Snap [lo, hi] to divisors of `pocketGcd`
+    while (lo <= hi && pocketGcd % lo !== 0) lo++;
+    while (lo <= hi && pocketGcd % hi !== 0) hi--;
+    if (lo > hi) return false;
+
+    if (commonShapes !== null) {
+      for (const k of [...commonShapes]) {
+        const sz = shapeSize(k);
+        const [bw, bh] = shapeSpan(k);
+        if (
+          commonNot.has(k) ||
+          sz < lo ||
+          sz > hi ||
+          pocketGcd % sz !== 0 ||
+          bw < reqMinDim ||
+          bh < reqMaxDim ||
+          (total / sz) * shapeParityDiff(k) < bDiff
+        ) {
+          commonShapes.delete(k);
+        }
+      }
+      if (commonShapes.size === 0) return false;
+      let sLo = Infinity;
+      let sHi = 0;
+      for (const k of commonShapes) {
+        const sz = shapeSize(k);
+        if (sz < sLo) sLo = sz;
+        if (sz > sHi) sHi = sz;
+      }
+      if (sLo > lo) lo = sLo;
+      if (sHi < hi) hi = sHi;
+      if (lo > hi) return false;
+    }
+
+    this.exactSize = lo === hi ? lo : null;
+
+    if (commonShapes === null && this.exactSize !== null && this.exactSize <= 6) {
+      const parityRatio = total / this.exactSize;
+      commonShapes = new Set(
+        allPolyominoes(this.exactSize).filter((k) => {
+          const [bw, bh] = shapeSpan(k);
+          return (
+            !commonNot.has(k) &&
+            bw >= reqMinDim &&
+            bh >= reqMaxDim &&
+            parityRatio * shapeParityDiff(k) >= bDiff
+          );
+        }),
+      );
+      if (commonShapes.size === 0) return false;
+    }
+
     for (const comp of state.comps.values()) {
       if (!state.narrow(comp, lo, hi)) return false;
-      if (pinned !== null && !state.restrictShapes(comp, [pinned])) return false;
+      if (commonShapes !== null) {
+        if (!state.restrictShapes(comp, commonShapes)) return false;
+      } else if (commonNot.size > 0) {
+        for (const k of commonNot) if (!state.excludeShape(comp, k)) return false;
+      }
+    }
+    this.cachedOwner = state.ownerId;
+    this.cachedVersion = state.version;
+    this.cachedLo = lo;
+    this.cachedHi = hi;
+    if (commonShapes?.size === 1) {
+      for (const k of commonShapes) this.cachedSingle = k;
+    } else {
+      this.cachedSingle = null;
     }
     return true;
   }
 
-  placementConflict(state: State, base: Comp, cells: readonly number[], _inside?: Int32Array, _stamp?: number, knownKey?: ShapeKey): boolean {
-    const key = knownKey ?? regionKey(state.grid.w, cells);
-    for (const comp of state.comps.values()) {
-      if (comp === base) continue;
-      if (cells.length < comp.lo || cells.length > comp.hi) return true;
-      if (comp.shapes?.size === 1 && !comp.shapes.has(key)) return true;
+  placementConflict(state: State, _base: Comp, cells: readonly number[], _inside?: Int32Array, _stamp?: number, knownKey?: ShapeKey): boolean {
+    if (state.ownerId !== this.cachedOwner || state.version !== this.cachedVersion) {
+      let lo = 1;
+      let hi = state.grid.activeCount;
+      let single: ShapeKey | null = null;
+      for (const comp of state.comps.values()) {
+        if (comp.lo > lo) lo = comp.lo;
+        if (comp.hi < hi) hi = comp.hi;
+        if (comp.shapes?.size === 1) {
+          for (const s of comp.shapes) single = s;
+        }
+      }
+      this.cachedOwner = state.ownerId;
+      this.cachedVersion = state.version;
+      this.cachedLo = lo;
+      this.cachedHi = hi;
+      this.cachedSingle = single;
+    }
+    if (cells.length < this.cachedLo || cells.length > this.cachedHi) return true;
+    if (this.cachedSingle !== null) {
+      const key = knownKey ?? regionKey(state.grid.w, cells);
+      if (key !== this.cachedSingle) return true;
     }
     return false;
   }
@@ -306,8 +797,26 @@ export class MismatchRule implements Rule {
   readonly kind = 'mismatch';
   /** with Boxy, the inventory of shapes is the rectangles only */
   private rectangles: boolean;
-  constructor(rectangles = false) {
+  private nonBoxy: boolean;
+  private conflictRules: Rule[] = [];
+  private cachedOwner = -1;
+  private cachedVersion = -1;
+  private cachedPinned = new Map<ShapeKey, number[]>();
+  constructor(rectangles = false, nonBoxy = false) {
     this.rectangles = rectangles;
+    this.nonBoxy = nonBoxy;
+  }
+
+  setConflictRules(rules: Rule[]): void {
+    this.conflictRules = rules.filter((r) => r.mergeConflict !== undefined && r !== this);
+  }
+
+  private hasConflict(state: State, A: Comp, B: Comp): boolean {
+    if (state.mergeConflict(A, B)) return true;
+    for (let i = 0; i < this.conflictRules.length; i++) {
+      if (this.conflictRules[i].mergeConflict!(state, A, B)) return true;
+    }
+    return false;
   }
 
   private inventory(m: number): number {
@@ -315,6 +824,13 @@ export class MismatchRule implements Rule {
       let count = 0;
       for (let w = 1; w * w <= m; w++) if (m % w === 0) count++;
       return count;
+    }
+    if (this.nonBoxy) {
+      if (m <= 2) return 0;
+      if (m > 8) return Infinity;
+      let rects = 0;
+      for (let w = 1; w * w <= m; w++) if (m % w === 0) rects++;
+      return allPolyominoes(m).length - rects;
     }
     if (m > 8) return Infinity;
     return allPolyominoes(m).length;
@@ -325,19 +841,23 @@ export class MismatchRule implements Rule {
   }
 
   /** Pocket id per cell: cells joined through non-wall edges (components that could still become one region). */
-  private pockets(state: State): { pocketOf: Int32Array; sizes: number[]; inner: number[][] } {
+  private pockets(state: State): { pocketOf: Int32Array; sizes: number[]; minLos: number[]; inner: number[][] } {
     const g = state.grid;
     const pocketOf = new Int32Array(g.cells).fill(-1);
     const sizes: number[] = [];
+    const minLos: number[] = [];
     const inner: number[][] = [];
     for (let start = 0; start < g.cells; start++) {
       if (!g.active[start] || pocketOf[start] >= 0) continue;
       const id = sizes.length;
       const cells: number[] = [start];
       const edges: number[] = [];
+      let minLo = state.compById[state.compOf[start]]!.lo;
       pocketOf[start] = id;
       for (let i = 0; i < cells.length; i++) {
         const c = cells[i];
+        const cLo = state.compById[state.compOf[c]]!.lo;
+        if (cLo < minLo) minLo = cLo;
         const es = g.adjEdge[c];
         for (let j = 0; j < es.length; j++) {
           const e = es[j];
@@ -351,13 +871,69 @@ export class MismatchRule implements Rule {
         }
       }
       sizes.push(cells.length);
+      minLos.push(minLo);
       inner.push(edges);
     }
-    return { pocketOf, sizes, inner };
+    return { pocketOf, sizes, minLos, inner };
   }
 
   propagate(state: State, out: Deduction[]): boolean {
-    const { pocketOf, sizes, inner } = this.pockets(state);
+    if (this.rectangles) {
+      for (const comp of state.comps.values()) {
+        if (comp.lo === comp.hi && comp.shapes === null && comp.lo <= 12) {
+          const allowed: ShapeKey[] = [];
+          for (let rw = 1; rw * rw <= comp.lo; rw++) {
+            if (comp.lo % rw !== 0) continue;
+            const rh = comp.lo / rw;
+            const pts: number[] = [];
+            for (let y = 0; y < rh; y++) for (let x = 0; x < rw; x++) pts.push(y * rw + x);
+            const rk = regionKey(rw, pts);
+            if (!comp.notShapes.has(rk)) allowed.push(rk);
+          }
+          if (!state.restrictShapes(comp, allowed)) return false;
+        }
+      }
+    } else {
+      let commonExact: number | null = null;
+      let uniformExact = true;
+      for (const comp of state.comps.values()) {
+        if (comp.lo === comp.hi && comp.lo <= 5) {
+          if (comp.shapes === null) {
+            const allowed = allPolyominoes(comp.lo).filter(
+              (k) => !comp.notShapes.has(k) && (!this.nonBoxy || !isRectangleKey(k)),
+            );
+            if (!state.restrictShapes(comp, allowed)) return false;
+          }
+          if (commonExact === null) commonExact = comp.lo;
+          else if (commonExact !== comp.lo) uniformExact = false;
+        } else {
+          uniformExact = false;
+        }
+      }
+      if (uniformExact && commonExact !== null && commonExact >= 2 && commonExact <= 5) {
+        const bank = allPolyominoes(commonExact).filter((k) => !this.nonBoxy || !isRectangleKey(k));
+        if (state.grid.activeCount === commonExact * bank.length) {
+          // mismatch-census: every allowed shape of size commonExact must appear once.
+          for (const k of bank) {
+            let holder: Comp | null = null;
+            let count = 0;
+            for (const comp of state.comps.values()) {
+              if (comp.shapes ? comp.shapes.has(k) : !comp.notShapes.has(k)) {
+                holder = comp;
+                count++;
+                if (count > 1) break;
+              }
+            }
+            if (count === 0) return false;
+            if (count === 1 && holder && (!holder.shapes || holder.shapes.size !== 1)) {
+              if (!state.restrictShapes(holder, [k])) return false;
+            }
+          }
+        }
+      }
+    }
+
+    const { pocketOf, sizes, minLos, inner } = this.pockets(state);
     // pinned components: a single allowed shape, or closed
     const pinned = new Map<number, ShapeKey>(); // comp id → shape
     const byShape = new Map<ShapeKey, number>();
@@ -366,21 +942,70 @@ export class MismatchRule implements Rule {
       if (comp.shapes?.size === 1) for (const s of comp.shapes) k = s;
       else if (state.isClosed(comp)) k = state.shapeOf(comp);
       if (k === null) continue;
-      const other = byShape.get(k);
-      // two pinned components of one shape in different pockets can never be one region
-      if (other !== undefined && pocketOf[state.comps.get(other)!.cells[0]] !== pocketOf[comp.cells[0]]) return false;
+      const otherId = byShape.get(k);
+      if (otherId !== undefined) {
+        const otherComp = state.compById[otherId]!;
+        if (pocketOf[otherComp.cells[0]] !== pocketOf[comp.cells[0]] || this.hasConflict(state, otherComp, comp)) {
+          return false;
+        }
+      }
       pinned.set(comp.id, k);
       byShape.set(k, comp.id);
     }
-    if (pinned.size === 0) return true;
-    // a pinned shape is excluded from every component in another pocket (those can never join it)
+
+    // a pinned shape is excluded from every component that can never merge with it
     for (const [id, k] of pinned) {
-      const pk = pocketOf[state.comps.get(id)!.cells[0]];
+      const owner = state.compById[id]!;
+      const pk = pocketOf[owner.cells[0]];
       for (const comp of state.comps.values()) {
-        if (comp.id === id || pocketOf[comp.cells[0]] === pk) continue;
+        if (comp.id === id) continue;
+        if (pocketOf[comp.cells[0]] === pk && !this.hasConflict(state, owner, comp)) continue;
         if (!state.excludeShape(comp, k)) return false;
       }
     }
+
+    // Slot reservation across mutually non-mergeable components (naked pairs of size-2 shape sets).
+    const pairBuckets = new Map<string, { comp: Comp; pk: number; keys: ShapeKey[] }[]>();
+    for (const comp of state.comps.values()) {
+      if (!comp.shapes || comp.shapes.size !== 2) continue;
+      const pk = pocketOf[comp.cells[0]];
+      const keys = [...comp.shapes].sort();
+      const sig = `${keys[0]}|${keys[1]}`;
+      let list = pairBuckets.get(sig);
+      if (!list) { list = []; pairBuckets.set(sig, list); }
+      list.push({ comp, pk, keys });
+    }
+    for (const list of pairBuckets.values()) {
+      if (list.length < 2) continue;
+      const group: { comp: Comp; pk: number; keys: ShapeKey[] }[] = [];
+      for (const item of list) {
+        let conflictsAll = true;
+        for (const m of group) {
+          if (m.pk === item.pk && !this.hasConflict(state, m.comp, item.comp)) {
+            conflictsAll = false;
+            break;
+          }
+        }
+        if (conflictsAll) group.push(item);
+      }
+      if (group.length > 2) return false;
+      if (group.length === 2) {
+        const c1 = group[0];
+        const c2 = group[1];
+        const [k1, k2] = c1.keys;
+        for (const comp of state.comps.values()) {
+          if (comp.id === c1.comp.id || comp.id === c2.comp.id) continue;
+          const pk = pocketOf[comp.cells[0]];
+          const sep1 = pk !== c1.pk || this.hasConflict(state, comp, c1.comp);
+          const sep2 = pk !== c2.pk || this.hasConflict(state, comp, c2.comp);
+          if (!sep1 || !sep2) continue;
+          if (!state.excludeShape(comp, k1) || !state.excludeShape(comp, k2)) return false;
+        }
+      }
+    }
+
+    if (pinned.size === 0) return true;
+
     // counting: a pocket cannot be cut when every shape a piece could take is already taken elsewhere
     const pinnedPocket = new Map<number, ShapeKey[]>();
     for (const [id, k] of pinned) {
@@ -395,20 +1020,45 @@ export class MismatchRule implements Rule {
       const takenShapes = new Set<ShapeKey>();
       for (const [id, k] of pinned) if (pocketOf[state.comps.get(id)!.cells[0]] !== pk) takenShapes.add(k);
       const takenBySize = new Map<number, number>();
-      for (const k of takenShapes) takenBySize.set(shapeSize(k), (takenBySize.get(shapeSize(k)) ?? 0) + 1);
-      let m = 0;
-      while (takenBySize.get(m + 1) === this.inventory(m + 1)) m++;
-      // a cut leaves one piece of at most floor(n/2) cells, all of whose shapes are taken
-      if (m > 0 && Math.floor(sizes[pk] / 2) <= m) for (const e of inner[pk]) out.push({ edge: e, value: JOIN, technique: 'mismatch-count', tier: 2 });
+      for (const k of takenShapes) {
+        if (this.nonBoxy && isRectangleKey(k)) continue;
+        if (this.rectangles && !isRectangleKey(k)) continue;
+        takenBySize.set(shapeSize(k), (takenBySize.get(shapeSize(k)) ?? 0) + 1);
+      }
+      let minAvail = Math.max(1, minLos[pk]);
+      while (minAvail <= 8 && (takenBySize.get(minAvail) ?? 0) >= this.inventory(minAvail)) {
+        minAvail++;
+      }
+      // If even the smallest untaken legal shape exceeds half the pocket, the pocket cannot split.
+      if (2 * minAvail > sizes[pk]) {
+        for (const e of inner[pk]) out.push({ edge: e, value: JOIN, technique: 'mismatch-count', tier: 2 });
+      }
     }
     return true;
   }
 
   placementConflict(state: State, base: Comp, cells: readonly number[], inside: Int32Array, stamp: number, knownKey?: ShapeKey): boolean {
+    if (state.ownerId !== this.cachedOwner || state.version !== this.cachedVersion) {
+      this.cachedPinned.clear();
+      for (const comp of state.comps.values()) {
+        if (comp.shapes?.size === 1) {
+          for (const s of comp.shapes) {
+            let arr = this.cachedPinned.get(s);
+            if (!arr) { arr = []; this.cachedPinned.set(s, arr); }
+            arr.push(comp.cells[0]);
+          }
+        }
+      }
+      this.cachedOwner = state.ownerId;
+      this.cachedVersion = state.version;
+    }
+    if (this.cachedPinned.size === 0) return false;
     const key = knownKey ?? regionKey(state.grid.w, cells);
-    for (const comp of state.comps.values()) {
-      if (comp === base || inside[comp.cells[0]] === stamp) continue;
-      if (comp.shapes?.size === 1 && comp.shapes.has(key)) return true;
+    const cellList = this.cachedPinned.get(key);
+    if (cellList === undefined) return false;
+    for (let i = 0; i < cellList.length; i++) {
+      const cell0 = cellList[i];
+      if (state.compOf[cell0] !== base.id && inside[cell0] !== stamp) return true;
     }
     return false;
   }

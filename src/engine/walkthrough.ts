@@ -1,0 +1,1499 @@
+import { createEngine, initialState, verify, type Engine } from './engine.ts';
+import { cellXY, edgeBetween, type Grid } from './grid.ts';
+import { allDeductions, SKILL_WEIGHT } from './logical.ts';
+import type { Deduction } from './rules/rule.ts';
+import { solve } from './solver.ts';
+import { chooseEdge } from './solver.ts';
+import { JOIN, UNKNOWN, WALL, type EdgeValue, type State } from './state.ts';
+import type { Clue, Labels, Puzzle } from './types.ts';
+
+export type WalkthroughLang = 'zh' | 'en' | 'ko';
+
+export interface WalkthroughVertexRef {
+  x: number;
+  y: number;
+}
+
+export interface WalkthroughEdgeChange {
+  edge: number;
+  value: 1 | 2;
+}
+
+export type WalkthroughEdgeRole =
+  | 'wall'
+  | 'join'
+  | 'context'
+  | 'assume-wall'
+  | 'assume-join'
+  | 'conflict';
+
+export interface WalkthroughFocusEdge {
+  edge: number;
+  role: WalkthroughEdgeRole;
+}
+
+export interface ContradictionSubStep {
+  index: number;
+  technique: string;
+  tier: number;
+  beforeEdges: Uint8Array;
+  afterEdges: Uint8Array;
+  deducedEdges: WalkthroughEdgeChange[];
+  focusCells: number[];
+  focusEdges: WalkthroughFocusEdge[];
+  focusVertices: WalkthroughVertexRef[];
+}
+
+export interface ContradictionChain {
+  assumption: WalkthroughEdgeChange;
+  initialEdges: Uint8Array;
+  afterAssumptionEdges: Uint8Array;
+  steps: ContradictionSubStep[];
+  conflictRule: string;
+  conflictEdges: WalkthroughFocusEdge[];
+  conflictCells: number[];
+  conflictVertices: WalkthroughVertexRef[];
+  finalEdges: Uint8Array;
+  conclusion: WalkthroughEdgeChange;
+}
+
+export interface WalkthroughStep {
+  index: number;
+  tier: number;
+  technique: string;
+  lessonId: string;
+  weight: number;
+  beforeEdges: Uint8Array;
+  afterEdges: Uint8Array;
+  deducedEdges: WalkthroughEdgeChange[];
+  focusCells: number[];
+  focusEdges: WalkthroughFocusEdge[];
+  focusVertices: WalkthroughVertexRef[];
+  contradictionChain?: ContradictionChain;
+}
+
+export interface ContradictionChainExplanation {
+  assumptionText: string;
+  subSteps: { title: string; detail: string }[];
+  conflictText: string;
+  conclusionText: string;
+}
+
+export interface WalkthroughExplanation {
+  title: string;
+  actionLabel: string;
+  summary: string;
+  lessonId: string;
+  chainExplanation?: ContradictionChainExplanation;
+}
+
+export interface WalkthroughResult {
+  solved: boolean;
+  broken: boolean;
+  usedSearchFallback: boolean;
+  initialEdges: Uint8Array;
+  steps: WalkthroughStep[];
+  labels?: Labels;
+}
+
+export interface BuildWalkthroughOptions {
+  /** Guard against pathological puzzles locking up the browser tab. */
+  deadlineMs?: number;
+  maxSteps?: number;
+}
+
+/**
+ * Canonical mapping from every logical solver technique (plus search fallback)
+ * to its matching interactive lesson id in `src/web/tipCatalog.ts`.
+ */
+export const TECHNIQUE_TO_LESSON: Record<string, string> = {
+  'fixed-wall': 'border',
+  'marker-wall': 'border',
+  'same-symbol': 'roseSeparate',
+  'one-symbol': 'roseSeparate',
+  'pocket-indivisible': 'areaRemainder',
+  'pocket-exit': 'exit',
+  'pocket-count': 'areaRemainder',
+  'boxy-fill': 'diagonal',
+  'boxy-unique-owner': 'boxyFactorOwner',
+  palisade: 'border',
+  compass: 'compassCount',
+  'compass-reach': 'reachEnvelope',
+  'fence-comp': 'fenceRotate',
+  'fence-deadend': 'fenceDeadEnd',
+  'shape-bank-geom': 'bankGeometry',
+  'mismatch-count': 'mismatchInventory',
+  'mingle-merge': 'mingleExclude',
+  bricky: 'vertex',
+  'bricky-size-sep': 'brickySizeSep',
+  'bricky-loopy': 'brickyThree',
+  loopy: 'parity',
+  'loopy-parity': 'parity',
+  'loopy-corner': 'loopyCorner',
+  'loopy-no-cross': 'diagonal',
+  'loopy-fence': 'parityFence',
+  watchtower: 'towerExtreme',
+  'watchtower-local': 'towerMid',
+  'two-region-diagonal': 'diagonal',
+  'two-region-boundary': 'border',
+  'difference-domain': 'diffParityBounds',
+  'nonboxy-cavity': 'nonBoxyBend',
+  'rose-bridge': 'rosePlanarity',
+  'rose-narrow-exit': 'roseNarrowExit',
+  'solitude-owner': 'solitudeEmpty',
+  'area-budget': 'areaBudget',
+  'size-full': 'areaFull',
+  'merge-conflict': 'sizeSepNeighbor',
+  'forced-exit': 'exit',
+  'reach-exact': 'reachEnvelope',
+  'reach-bridge': 'reachEnvelope',
+  'shape-place': 'shapeFilter',
+  lookahead: 'sealContradiction',
+  bifurcation: 'sealContradiction',
+  'complete-search': 'sealContradiction',
+};
+
+export const SIMPLE_BATCH_TECHNIQUES = new Set([
+  'fixed-wall',
+  'marker-wall',
+  'same-symbol',
+  'one-symbol',
+  'palisade',
+  'size-full',
+  'boxy-fill',
+  'bricky',
+  'loopy',
+  'compass',
+  'watchtower',
+  'pocket-indivisible',
+  'pocket-exit',
+  'pocket-count',
+  'forced-exit',
+  'merge-conflict',
+  'mingle-merge',
+  'mismatch-count',
+  'fence-comp',
+  'fence-deadend',
+  'shape-bank-geom',
+  'bricky-size-sep',
+  'bricky-loopy',
+  'loopy-parity',
+  'loopy-corner',
+  'loopy-no-cross',
+  'loopy-fence',
+  'watchtower-local',
+  'two-region-diagonal',
+  'two-region-boundary',
+  'difference-domain',
+  'nonboxy-cavity',
+]);
+
+const VERTEX_TECHNIQUES = new Set([
+  'bricky',
+  'bricky-size-sep',
+  'bricky-loopy',
+  'loopy',
+  'loopy-parity',
+  'loopy-corner',
+  'loopy-no-cross',
+  'loopy-fence',
+  'watchtower',
+  'watchtower-local',
+  'two-region-diagonal',
+]);
+
+export function lessonIdForTechnique(technique: string, puzzle: Puzzle): string {
+  if (technique === 'same-symbol' || technique === 'merge-conflict') {
+    const hasSizeSep = puzzle.clues.some((c) => c.type === 'sizeSeparation');
+    const hasMingle = puzzle.clues.some((c) => c.type === 'mingle');
+    const hasMatch = puzzle.clues.some((c) => c.type === 'match');
+    const hasMismatch = puzzle.clues.some((c) => c.type === 'mismatch');
+    const hasRose = puzzle.clues.some((c) => c.type === 'rose' || c.type === 'solitude');
+    if (hasSizeSep && !hasRose) return 'sizeSepNeighbor';
+    if (hasMingle && !hasRose) return 'mingleExclude';
+    if ((hasMatch || hasMismatch) && !hasRose) return 'matchFeature';
+  }
+  if (technique === 'two-region-boundary') {
+    const hasDifference = puzzle.clues.some((c) => c.type === 'difference');
+    if (hasDifference) return 'geminiAreaParity';
+  }
+  return TECHNIQUE_TO_LESSON[technique] ?? 'border';
+}
+
+function vertexKey(x: number, y: number): string {
+  return `${x},${y}`;
+}
+
+function edgeVertices(g: Grid, e: number): [WalkthroughVertexRef, WalkthroughVertexRef] {
+  const [ax, ay] = cellXY(g, g.edgeA[e]);
+  const [bx, by] = cellXY(g, g.edgeB[e]);
+  if (ax === bx) {
+    const vy = Math.max(ay, by);
+    return [
+      { x: ax, y: vy },
+      { x: ax + 1, y: vy },
+    ];
+  }
+  const vx = Math.max(ax, bx);
+  return [
+    { x: vx, y: ay },
+    { x: vx, y: ay + 1 },
+  ];
+}
+
+function edgesIncidentToVertex(g: Grid, vx: number, vy: number): { edges: number[]; cells: number[] } {
+  const candidates: [number, number][] = [
+    [vx - 1, vy - 1],
+    [vx, vy - 1],
+    [vx - 1, vy],
+    [vx, vy],
+  ];
+  const insideCell = (cx: number, cy: number): number => {
+    if (cx < 0 || cy < 0 || cx >= g.w || cy >= g.h) return -1;
+    const id = cy * g.w + cx;
+    return g.active[id] ? id : -1;
+  };
+  const cells = candidates.map(([cx, cy]) => insideCell(cx, cy)).filter((id) => id >= 0);
+  const [tl, tr, bl, br] = candidates.map(([cx, cy]) => insideCell(cx, cy));
+  const pairs: [number, number][] = [
+    [tl, tr],
+    [bl, br],
+    [tl, bl],
+    [tr, br],
+  ];
+  const edges: number[] = [];
+  for (const [a, b] of pairs) {
+    if (a < 0 || b < 0) continue;
+    const e = edgeBetween(g, a, b);
+    if (e >= 0) edges.push(e);
+  }
+  return { edges, cells };
+}
+
+function collectLiteralBorderEdges(g: Grid, puzzle: Puzzle): Set<number> {
+  const set = new Set<number>();
+  const addRef = (a: number, b: number) => {
+    const e = edgeBetween(g, a, b);
+    if (e >= 0) set.add(e);
+  };
+  if (puzzle.walls) {
+    for (const w of puzzle.walls) addRef(w.a, w.b);
+  }
+  for (const clue of puzzle.clues) {
+    if (
+      clue.type === 'gemini' ||
+      clue.type === 'delta' ||
+      clue.type === 'inequality' ||
+      clue.type === 'difference'
+    ) {
+      addRef(clue.edge.a, clue.edge.b);
+    }
+  }
+  return set;
+}
+
+interface ClueIndex {
+  byCell: Map<number, Clue[]>;
+  byEdge: Map<number, Clue[]>;
+  watchtowerKeys: Set<string>;
+}
+
+function indexClues(g: Grid, puzzle: Puzzle): ClueIndex {
+  const byCell = new Map<number, Clue[]>();
+  const byEdge = new Map<number, Clue[]>();
+  const watchtowerKeys = new Set<string>();
+  const addCell = (cell: number, clue: Clue) => {
+    let arr = byCell.get(cell);
+    if (!arr) {
+      arr = [];
+      byCell.set(cell, arr);
+    }
+    arr.push(clue);
+  };
+  for (const clue of puzzle.clues) {
+    switch (clue.type) {
+      case 'areaNumber':
+      case 'polyomino':
+      case 'palisade':
+      case 'fenceShape':
+      case 'compass':
+        addCell(clue.cell, clue);
+        break;
+      case 'rose':
+        for (const s of clue.symbols) addCell(s.cell, clue);
+        break;
+      case 'watchtower':
+        watchtowerKeys.add(vertexKey(clue.x, clue.y));
+        break;
+      case 'gemini':
+      case 'delta':
+      case 'inequality':
+      case 'difference': {
+        const e = edgeBetween(g, clue.edge.a, clue.edge.b);
+        if (e >= 0) {
+          let arr = byEdge.get(e);
+          if (!arr) {
+            arr = [];
+            byEdge.set(e, arr);
+          }
+          arr.push(clue);
+        }
+        break;
+      }
+    }
+  }
+  return { byCell, byEdge, watchtowerKeys };
+}
+
+function inferInitTechnique(
+  g: Grid,
+  clues: ClueIndex,
+  puzzle: Puzzle,
+  e: number,
+  val: EdgeValue,
+): string {
+  const ca = clues.byCell.get(g.edgeA[e]) ?? [];
+  const cb = clues.byCell.get(g.edgeB[e]) ?? [];
+  const all = [...ca, ...cb];
+  if (all.some((c) => c.type === 'palisade')) return 'palisade';
+  if (all.some((c) => c.type === 'compass')) return 'compass';
+  if (all.some((c) => c.type === 'fenceShape')) return 'fence-comp';
+  if (val === WALL && ca.length > 0 && cb.length > 0) {
+    if (puzzle.clues.some((c) => c.type === 'rose' || c.type === 'solitude')) return 'one-symbol';
+    return 'same-symbol';
+  }
+  if (ca.length > 0 && cb.length > 0 && puzzle.clues.some((c) => c.type === 'sizeSeparation')) {
+    return 'same-symbol';
+  }
+  return puzzle.clues.some((c) => c.type === 'palisade') ? 'palisade' : 'fixed-wall';
+}
+
+function choosePrimaryVertex(
+  g: Grid,
+  clues: ClueIndex,
+  edges: Uint8Array,
+  tech: string,
+  firstEdge: number,
+): WalkthroughVertexRef | null {
+  const vs = edgeVertices(g, firstEdge);
+  let best = vs[0];
+  let bestScore = -1;
+  for (const v of vs) {
+    let score = 0;
+    const key = vertexKey(v.x, v.y);
+    if ((tech === 'watchtower' || tech === 'watchtower-local') && clues.watchtowerKeys.has(key)) {
+      score += 100;
+    }
+    const { edges: inc } = edgesIncidentToVertex(g, v.x, v.y);
+    for (const ie of inc) {
+      if (edges[ie] === WALL) score += 2;
+      else if (edges[ie] === JOIN) score += 1;
+    }
+    if (v.x === 0 || v.x === g.w || v.y === 0 || v.y === g.h) score += 2;
+    if (score > bestScore) {
+      bestScore = score;
+      best = v;
+    }
+  }
+  return best;
+}
+
+function clusterDeductions(
+  g: Grid,
+  state: State,
+  clues: ClueIndex,
+  deds: Deduction[],
+): Deduction[] {
+  // Choose the lowest tier first, and within that tier the lightest-weight skill so simpler moves come first.
+  let minTier = deds[0].tier;
+  for (const d of deds) if (d.tier < minTier) minTier = d.tier;
+  const atTier = deds.filter((d) => d.tier === minTier);
+  atTier.sort((a, b) => (SKILL_WEIGHT[a.technique] ?? 1) - (SKILL_WEIGHT[b.technique] ?? 1));
+  const tech = atTier[0].technique;
+  const sameTech = atTier.filter((d) => d.technique === tech);
+
+  if (tech === 'lookahead' || tech === 'bifurcation' || sameTech.length === 1) return [sameTech[0]];
+
+  // Consecutive / same-round applications of a simple skill apply together in one step.
+  if (SIMPLE_BATCH_TECHNIQUES.has(tech)) return sameTech;
+
+  const first = sameTech[0];
+  if (VERTEX_TECHNIQUES.has(tech)) {
+    const v = choosePrimaryVertex(g, clues, state.edge, tech, first.edge);
+    if (v) {
+      const vk = vertexKey(v.x, v.y);
+      const local = sameTech.filter((d) =>
+        edgeVertices(g, d.edge).some((dv) => vertexKey(dv.x, dv.y) === vk),
+      );
+      if (local.length > 0) return local.slice(0, 6);
+    }
+  }
+
+  const seedComps = new Set<number>([state.compOf[g.edgeA[first.edge]], state.compOf[g.edgeB[first.edge]]]);
+  const seedCells = new Set<number>([g.edgeA[first.edge], g.edgeB[first.edge]]);
+  const local: Deduction[] = [first];
+  const maxBatch = 6;
+  for (let i = 1; i < sameTech.length && local.length < maxBatch; i++) {
+    const d = sameTech[i];
+    const a = g.edgeA[d.edge];
+    const b = g.edgeB[d.edge];
+    const ca = state.compOf[a];
+    const cb = state.compOf[b];
+    if (seedComps.has(ca) || seedComps.has(cb) || seedCells.has(a) || seedCells.has(b)) {
+      local.push(d);
+      seedComps.add(ca);
+      seedComps.add(cb);
+      seedCells.add(a);
+      seedCells.add(b);
+    }
+  }
+  return local;
+}
+
+function buildStepHighlights(
+  g: Grid,
+  stateBefore: State,
+  clues: ClueIndex,
+  tech: string,
+  changes: WalkthroughEdgeChange[],
+): {
+  focusCells: number[];
+  focusEdges: WalkthroughFocusEdge[];
+  focusVertices: WalkthroughVertexRef[];
+} {
+  const focusCellSet = new Set<number>();
+  const focusEdgeMap = new Map<number, WalkthroughEdgeRole>();
+  const focusVertexMap = new Map<string, WalkthroughVertexRef>();
+
+  for (const ch of changes) {
+    focusEdgeMap.set(ch.edge, ch.value === WALL ? 'wall' : 'join');
+    const a = g.edgeA[ch.edge];
+    const b = g.edgeB[ch.edge];
+    focusCellSet.add(a);
+    focusCellSet.add(b);
+
+    for (const c of [a, b]) {
+      const comp = stateBefore.compById[stateBefore.compOf[c]];
+      if (comp) {
+        if (comp.cells.length <= 10) {
+          for (const cc of comp.cells) focusCellSet.add(cc);
+        } else {
+          for (const cc of comp.cells) {
+            if (clues.byCell.has(cc)) focusCellSet.add(cc);
+          }
+        }
+      }
+      // Also highlight known walls on palisade / fenceShape cells involved.
+      const cellClues = clues.byCell.get(c);
+      if (cellClues?.some((cl) => cl.type === 'palisade' || cl.type === 'fenceShape')) {
+        for (const ae of g.adjEdge[c]) {
+          if (!focusEdgeMap.has(ae) && stateBefore.edge[ae] !== UNKNOWN) {
+            focusEdgeMap.set(ae, 'context');
+          }
+        }
+      }
+    }
+
+    if (VERTEX_TECHNIQUES.has(tech)) {
+      const v = choosePrimaryVertex(g, clues, stateBefore.edge, tech, ch.edge);
+      if (v) {
+        focusVertexMap.set(vertexKey(v.x, v.y), v);
+        const { edges: incEdges, cells: incCells } = edgesIncidentToVertex(g, v.x, v.y);
+        for (const ic of incCells) focusCellSet.add(ic);
+        for (const ie of incEdges) {
+          if (!focusEdgeMap.has(ie) && stateBefore.edge[ie] === WALL) {
+            focusEdgeMap.set(ie, 'context');
+          }
+        }
+      }
+    }
+  }
+
+  // Highlight relevant edge clues sitting on any focus cells' components' perimeter.
+  for (const [edgeId] of clues.byEdge) {
+    if (focusEdgeMap.has(edgeId)) continue;
+    const ea = g.edgeA[edgeId];
+    const eb = g.edgeB[edgeId];
+    if (focusCellSet.has(ea) && focusCellSet.has(eb)) {
+      focusEdgeMap.set(edgeId, 'context');
+    }
+  }
+
+  const focusEdges: WalkthroughFocusEdge[] = [];
+  for (const [edge, role] of focusEdgeMap) focusEdges.push({ edge, role });
+  return {
+    focusCells: [...focusCellSet],
+    focusEdges,
+    focusVertices: [...focusVertexMap.values()],
+  };
+}
+
+function narrowFactsOnly(engine: Engine, state: State): boolean {
+  const scratch: Deduction[] = [];
+  for (const r of engine.rules) {
+    if (!r.propagate(state, scratch)) return false;
+  }
+  return true;
+}
+
+/** Collect every edge transition caused by `setEdge` (including auto-joined intra-component edges). */
+function syncStepDiffs(
+  g: Grid,
+  beforeEdges: Uint8Array,
+  afterEdges: Uint8Array,
+  focusCells: number[],
+  focusEdges: WalkthroughFocusEdge[],
+): { deducedEdges: WalkthroughEdgeChange[]; focusCells: number[]; focusEdges: WalkthroughFocusEdge[] } {
+  const deducedEdges: WalkthroughEdgeChange[] = [];
+  const edgeRole = new Map<number, WalkthroughEdgeRole>(focusEdges.map((fe) => [fe.edge, fe.role]));
+  const cellSet = new Set<number>(focusCells);
+  for (let e = 0; e < g.edges; e++) {
+    if (beforeEdges[e] !== afterEdges[e]) {
+      const val = afterEdges[e] as 1 | 2;
+      deducedEdges.push({ edge: e, value: val });
+      edgeRole.set(e, val === WALL ? 'wall' : 'join');
+      cellSet.add(g.edgeA[e]);
+      cellSet.add(g.edgeB[e]);
+    }
+  }
+  const mergedEdges: WalkthroughFocusEdge[] = [];
+  for (const [edge, role] of edgeRole) mergedEdges.push({ edge, role });
+  return { deducedEdges, focusCells: [...cellSet], focusEdges: mergedEdges };
+}
+
+function traceContradictionChain(
+  engine: Engine,
+  stateBefore: State,
+  clueIndex: ClueIndex,
+  forcedEdge: number,
+  forcedVal: 1 | 2,
+): ContradictionChain {
+  const g = engine.grid;
+  const assumeVal: 1 | 2 = forcedVal === WALL ? JOIN : WALL;
+  const assumeRole: WalkthroughEdgeRole = assumeVal === WALL ? 'assume-wall' : 'assume-join';
+  const sim = stateBefore.clone();
+  const initialEdges = sim.edge.slice();
+
+  if (!sim.setEdge(forcedEdge, assumeVal)) {
+    return {
+      assumption: { edge: forcedEdge, value: assumeVal },
+      initialEdges,
+      afterAssumptionEdges: initialEdges,
+      steps: [],
+      conflictRule: 'conflict-edge',
+      conflictEdges: [{ edge: forcedEdge, role: 'conflict' }],
+      conflictCells: [g.edgeA[forcedEdge], g.edgeB[forcedEdge]],
+      conflictVertices: [],
+      finalEdges: initialEdges,
+      conclusion: { edge: forcedEdge, value: forcedVal },
+    };
+  }
+
+  const afterAssumptionEdges = sim.edge.slice();
+  const subSteps: ContradictionSubStep[] = [];
+  const maxSubSteps = Math.min(200, Math.max(60, g.edges));
+  let conflictRule = 'rule';
+  let conflictEdges: WalkthroughFocusEdge[] = [{ edge: forcedEdge, role: 'conflict' }];
+  let conflictCells: number[] = [g.edgeA[forcedEdge], g.edgeB[forcedEdge]];
+  let conflictVertices: WalkthroughVertexRef[] = [];
+
+  for (let round = 0; round < maxSubSteps; round++) {
+    const ds: Deduction[] = [];
+    let failedRule: string | null = null;
+    for (const r of engine.rules) {
+      if (!r.propagate(sim, ds)) {
+        failedRule = r.kind;
+        break;
+      }
+    }
+    if (failedRule !== null) {
+      conflictRule = failedRule;
+      const prev = subSteps[subSteps.length - 1];
+      if (prev) {
+        conflictCells = prev.focusCells.slice(0, 10);
+        conflictEdges = prev.deducedEdges.map((ch) => ({ edge: ch.edge, role: 'conflict' }));
+        conflictVertices = prev.focusVertices;
+      }
+      break;
+    }
+
+    // Check for simultaneous conflicting deductions within `ds` or against settled `sim.edge`.
+    const byEdge = new Map<number, Deduction>();
+    let conflictingDed: Deduction | null = null;
+    for (const d of ds) {
+      const cur = sim.edge[d.edge];
+      if (cur !== UNKNOWN && cur !== d.value) {
+        conflictingDed = d;
+        break;
+      }
+      const prev = byEdge.get(d.edge);
+      if (prev && prev.value !== d.value) {
+        conflictingDed = d;
+        break;
+      }
+      if (!prev && cur === UNKNOWN) byEdge.set(d.edge, d);
+    }
+    if (conflictingDed) {
+      conflictRule = conflictingDed.technique;
+      conflictEdges = [{ edge: conflictingDed.edge, role: 'conflict' }];
+      conflictCells = [g.edgeA[conflictingDed.edge], g.edgeB[conflictingDed.edge]];
+      break;
+    }
+
+    const fresh = [...byEdge.values()];
+    if (fresh.length === 0) {
+      if (sim.isComplete() && !verify(engine, sim.labels())) {
+        conflictRule = 'verify';
+      }
+      const prev = subSteps[subSteps.length - 1];
+      if (prev) {
+        conflictCells = prev.focusCells.slice(0, 10);
+        conflictEdges = prev.deducedEdges.map((ch) => ({ edge: ch.edge, role: 'conflict' }));
+        conflictVertices = prev.focusVertices;
+      }
+      break;
+    }
+
+    let minTier = fresh[0].tier;
+    for (const d of fresh) if (d.tier < minTier) minTier = d.tier;
+    const atTier = fresh.filter((d) => d.tier === minTier);
+    atTier.sort((a, b) => (SKILL_WEIGHT[a.technique] ?? 1) - (SKILL_WEIGHT[b.technique] ?? 1));
+    const subTech = atTier[0].technique;
+    const sameSubTech = atTier.filter((d) => d.technique === subTech);
+
+    const subApplied: WalkthroughEdgeChange[] = sameSubTech.map((d) => ({
+      edge: d.edge,
+      value: d.value as 1 | 2,
+    }));
+    const hl = buildStepHighlights(g, sim, clueIndex, subTech, subApplied);
+    const subBefore = sim.edge.slice();
+    let brokeEdge = -1;
+    for (const ch of subApplied) {
+      if (sim.edge[ch.edge] === ch.value) continue;
+      if (!sim.setEdge(ch.edge, ch.value)) {
+        brokeEdge = ch.edge;
+        break;
+      }
+    }
+    if (brokeEdge >= 0) {
+      conflictRule = subTech;
+      conflictEdges = [{ edge: brokeEdge, role: 'conflict' }];
+      conflictCells = [g.edgeA[brokeEdge], g.edgeB[brokeEdge]];
+      break;
+    }
+    const subAfter = sim.edge.slice();
+    const synced = syncStepDiffs(g, subBefore, subAfter, hl.focusCells, hl.focusEdges);
+    const edgeList = synced.focusEdges.filter((fe) => fe.edge !== forcedEdge);
+    edgeList.unshift({ edge: forcedEdge, role: assumeRole });
+
+    subSteps.push({
+      index: subSteps.length,
+      technique: subTech,
+      tier: minTier,
+      beforeEdges: subBefore,
+      afterEdges: subAfter,
+      deducedEdges: synced.deducedEdges,
+      focusCells: synced.focusCells,
+      focusEdges: edgeList,
+      focusVertices: hl.focusVertices,
+    });
+  }
+
+  return {
+    assumption: { edge: forcedEdge, value: assumeVal },
+    initialEdges,
+    afterAssumptionEdges,
+    steps: subSteps,
+    conflictRule,
+    conflictEdges,
+    conflictCells,
+    conflictVertices,
+    finalEdges: sim.edge.slice(),
+    conclusion: { edge: forcedEdge, value: forcedVal },
+  };
+}
+
+export function buildWalkthrough(puzzle: Puzzle, opts: BuildWalkthroughOptions = {}): WalkthroughResult {
+  const engine = createEngine(puzzle);
+  const g = engine.grid;
+  const literalWalls = collectLiteralBorderEdges(g, puzzle);
+  const clueIndex = indexClues(g, puzzle);
+
+  const initialEdges = new Uint8Array(g.edges);
+  for (const e of literalWalls) initialEdges[e] = WALL;
+
+  const state = initialState(engine, { propagate: false });
+  if (!state) {
+    return { solved: false, broken: true, usedSearchFallback: false, initialEdges, steps: [] };
+  }
+
+  const steps: WalkthroughStep[] = [];
+  const deadlineMs = opts.deadlineMs;
+  const maxSteps = opts.maxSteps ?? 1200;
+
+  // Step 0 -> 1+: turn any edges forced immediately inside Rule.init() (excluding printed border clues)
+  // into explicit initial steps so the user walks from the clean unsolved board.
+  const initDeds: Deduction[] = [];
+  for (let e = 0; e < g.edges; e++) {
+    if (state.edge[e] !== UNKNOWN && state.edge[e] !== initialEdges[e]) {
+      const val = state.edge[e] as 1 | 2;
+      initDeds.push({
+        edge: e,
+        value: val,
+        technique: inferInitTechnique(g, clueIndex, puzzle, e, val),
+        tier: 1,
+      });
+    }
+  }
+
+  if (initDeds.length > 0) {
+    // Group all initial deductions sharing the same skill into one batch step.
+    let cursor = initialEdges.slice();
+    const remaining = [...initDeds];
+    while (remaining.length > 0 && steps.length < maxSteps) {
+      const seed = remaining.shift()!;
+      const group: WalkthroughEdgeChange[] = [{ edge: seed.edge, value: seed.value as 1 | 2 }];
+      for (let i = remaining.length - 1; i >= 0; i--) {
+        if (remaining[i].technique === seed.technique) {
+          group.push({ edge: remaining[i].edge, value: remaining[i].value as 1 | 2 });
+          remaining.splice(i, 1);
+        }
+      }
+      const nextCursor = cursor.slice();
+      for (const gch of group) nextCursor[gch.edge] = gch.value;
+      const synced = syncStepDiffs(g, cursor, nextCursor, [], []);
+      steps.push({
+        index: steps.length,
+        tier: 1,
+        technique: seed.technique,
+        lessonId: lessonIdForTechnique(seed.technique, puzzle),
+        weight: SKILL_WEIGHT[seed.technique] ?? 0.1,
+        beforeEdges: cursor,
+        afterEdges: nextCursor,
+        deducedEdges: synced.deducedEdges,
+        focusCells: synced.focusCells,
+        focusEdges: synced.focusEdges,
+        focusVertices: [],
+      });
+      cursor = nextCursor;
+    }
+  }
+
+  let usedSearchFallback = false;
+  let searchSolution: Labels | null = null;
+
+  while (!state.isComplete() && steps.length < maxSteps) {
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) break;
+
+    const deds = allDeductions(engine, state);
+    if (deds === null) {
+      return {
+        solved: false,
+        broken: true,
+        usedSearchFallback,
+        initialEdges,
+        steps,
+      };
+    }
+
+    if (deds.length > 0) {
+      const batch = clusterDeductions(g, state, clueIndex, deds);
+      const tech = batch[0].technique;
+      const tier = batch[0].tier;
+      const pending = batch.filter((d) => state.edge[d.edge] === UNKNOWN);
+      if (pending.length === 0) continue;
+
+      if (SIMPLE_BATCH_TECHNIQUES.has(tech)) {
+        const beforeEdges = state.edge.slice();
+        const accCells = new Set<number>();
+        const accEdgeRoles = new Map<number, WalkthroughEdgeRole>();
+        const accVertices = new Map<string, WalkthroughVertexRef>();
+        let curBatch: Deduction[] = pending;
+
+        for (;;) {
+          const waveApplied: WalkthroughEdgeChange[] = [];
+          for (const d of curBatch) {
+            if (state.edge[d.edge] === UNKNOWN) {
+              waveApplied.push({ edge: d.edge, value: d.value as 1 | 2 });
+            }
+          }
+          if (waveApplied.length > 0) {
+            const hl = buildStepHighlights(g, state, clueIndex, tech, waveApplied);
+            for (const c of hl.focusCells) accCells.add(c);
+            for (const fe of hl.focusEdges) {
+              const prev = accEdgeRoles.get(fe.edge);
+              if (!prev || prev === 'context') accEdgeRoles.set(fe.edge, fe.role);
+            }
+            for (const v of hl.focusVertices) accVertices.set(vertexKey(v.x, v.y), v);
+
+            for (const ch of waveApplied) {
+              if (state.edge[ch.edge] === ch.value) continue;
+              if (!state.setEdge(ch.edge, ch.value)) {
+                return { solved: false, broken: true, usedSearchFallback, initialEdges, steps };
+              }
+            }
+          }
+          if (!narrowFactsOnly(engine, state)) {
+            return { solved: false, broken: true, usedSearchFallback, initialEdges, steps };
+          }
+          if (state.isComplete() || (deadlineMs !== undefined && Date.now() >= deadlineMs)) break;
+
+          const nextDeds = allDeductions(engine, state);
+          if (nextDeds === null) {
+            return { solved: false, broken: true, usedSearchFallback, initialEdges, steps };
+          }
+          if (nextDeds.length === 0) break;
+          const nextCluster = clusterDeductions(g, state, clueIndex, nextDeds);
+          if (nextCluster[0].technique !== tech) break;
+          curBatch = nextCluster;
+        }
+
+        const afterEdges = state.edge.slice();
+        const combinedFocusEdges: WalkthroughFocusEdge[] = [];
+        for (const [edge, role] of accEdgeRoles) combinedFocusEdges.push({ edge, role });
+        const synced = syncStepDiffs(g, beforeEdges, afterEdges, [...accCells], combinedFocusEdges);
+
+        steps.push({
+          index: steps.length,
+          tier,
+          technique: tech,
+          lessonId: lessonIdForTechnique(tech, puzzle),
+          weight: SKILL_WEIGHT[tech] ?? 0.5,
+          beforeEdges,
+          afterEdges,
+          deducedEdges: synced.deducedEdges,
+          focusCells: synced.focusCells,
+          focusEdges: synced.focusEdges,
+          focusVertices: [...accVertices.values()],
+        });
+        continue;
+      }
+
+      const applied: WalkthroughEdgeChange[] = pending.map((d) => ({
+        edge: d.edge,
+        value: d.value as 1 | 2,
+      }));
+      const contradictionChain =
+        (tech === 'lookahead' || tech === 'bifurcation') && applied.length === 1
+          ? traceContradictionChain(engine, state, clueIndex, applied[0].edge, applied[0].value)
+          : undefined;
+      const { focusCells, focusEdges, focusVertices } = buildStepHighlights(
+        g,
+        state,
+        clueIndex,
+        tech,
+        applied,
+      );
+
+      const beforeEdges = state.edge.slice();
+      for (const ch of applied) {
+        if (state.edge[ch.edge] === ch.value) continue;
+        if (!state.setEdge(ch.edge, ch.value)) {
+          return { solved: false, broken: true, usedSearchFallback, initialEdges, steps };
+        }
+      }
+      const afterEdges = state.edge.slice();
+      const synced = syncStepDiffs(g, beforeEdges, afterEdges, focusCells, focusEdges);
+
+      steps.push({
+        index: steps.length,
+        tier,
+        technique: tech,
+        lessonId: lessonIdForTechnique(tech, puzzle),
+        weight: SKILL_WEIGHT[tech] ?? 0.5,
+        beforeEdges,
+        afterEdges,
+        deducedEdges: synced.deducedEdges,
+        focusCells: synced.focusCells,
+        focusEdges: synced.focusEdges,
+        focusVertices,
+        ...(contradictionChain ? { contradictionChain } : {}),
+      });
+
+      if (!narrowFactsOnly(engine, state)) {
+        return { solved: false, broken: true, usedSearchFallback, initialEdges, steps };
+      }
+      continue;
+    }
+
+    // Direct logical solver exhausted — fall back cleanly to complete search so
+    // the player can always finish stepping through to the complete verified solution.
+    if (!searchSolution) {
+      const remMs = deadlineMs !== undefined ? Math.max(200, deadlineMs - Date.now()) : 2000;
+      const solRes = solve(engine, { limit: 1, deadlineMs: Date.now() + remMs });
+      if (solRes.solutions.length === 0) {
+        return { solved: false, broken: true, usedSearchFallback, initialEdges, steps };
+      }
+      searchSolution = solRes.solutions[0];
+    }
+
+    let edge = chooseEdge(state);
+    if (edge < 0) {
+      for (let e = 0; e < g.edges; e++) {
+        if (state.edge[e] === UNKNOWN) {
+          edge = e;
+          break;
+        }
+      }
+    }
+    if (edge < 0) break;
+
+    usedSearchFallback = true;
+    const val: 1 | 2 = searchSolution[g.edgeA[edge]] === searchSolution[g.edgeB[edge]] ? JOIN : WALL;
+    const applied: WalkthroughEdgeChange[] = [{ edge, value: val }];
+    const { focusCells, focusEdges, focusVertices } = buildStepHighlights(
+      g,
+      state,
+      clueIndex,
+      'complete-search',
+      applied,
+    );
+    const beforeEdges = state.edge.slice();
+    if (!state.setEdge(edge, val)) {
+      return { solved: false, broken: true, usedSearchFallback, initialEdges, steps };
+    }
+    const afterEdges = state.edge.slice();
+    const synced = syncStepDiffs(g, beforeEdges, afterEdges, focusCells, focusEdges);
+
+    steps.push({
+      index: steps.length,
+      tier: 6,
+      technique: 'complete-search',
+      lessonId: lessonIdForTechnique('complete-search', puzzle),
+      weight: 5.0,
+      beforeEdges,
+      afterEdges,
+      deducedEdges: synced.deducedEdges,
+      focusCells: synced.focusCells,
+      focusEdges: synced.focusEdges,
+      focusVertices,
+    });
+
+    if (!narrowFactsOnly(engine, state)) {
+      return { solved: false, broken: true, usedSearchFallback, initialEdges, steps };
+    }
+  }
+
+  if (!state.isComplete()) {
+    return { solved: false, broken: false, usedSearchFallback, initialEdges, steps };
+  }
+  const labels = state.labels();
+  const ok = verify(engine, labels);
+  return {
+    solved: ok,
+    broken: !ok,
+    usedSearchFallback,
+    initialEdges,
+    steps,
+    labels: ok ? labels : undefined,
+  };
+}
+
+const TECHNIQUE_NAMES: Record<WalkthroughLang, Record<string, string>> = {
+  zh: {
+    'fixed-wall': '既定边界',
+    'marker-wall': '标记边界',
+    'same-symbol': '同符号隔离',
+    'one-symbol': '单符号分隔',
+    'pocket-indivisible': '不可分割口袋整体同区',
+    'pocket-exit': '单出口小口袋整体同区',
+    'pocket-count': '口袋连通度与面积模数',
+    'boxy-fill': '矩形补角',
+    'boxy-unique-owner': '矩形唯一归属',
+    palisade: '围栏数字',
+    compass: '指南针方向定边',
+    'compass-reach': '指南针最小可达域',
+    'fence-comp': '栅栏几何定型',
+    'fence-deadend': '栅栏三墙死胡同排除',
+    'shape-bank-geom': '形状池几何共性定界',
+    'mismatch-count': '异形小块清点',
+    'mingle-merge': '相异接触反推合并',
+    bricky: '三面墙定唯一出口',
+    'bricky-size-sep': '砖墙奇偶与同色分离',
+    'bricky-loopy': '双面积砖环禁三叉',
+    loopy: '环纹顶点偶数度',
+    'loopy-parity': '环纹黑白奇偶染色',
+    'loopy-corner': '环纹凹角斜穿定色',
+    'loopy-no-cross': '环纹禁四叉定色',
+    'loopy-fence': '环纹栅栏奇偶映射',
+    watchtower: '瞭望塔极值定边',
+    'watchtower-local': '瞭望塔局部区域划分',
+    'two-region-diagonal': '双色棋盘斜角禁用',
+    'two-region-boundary': '双区域边界单段连通',
+    'difference-domain': '差值域集与奇偶收缩',
+    'nonboxy-cavity': '非矩形禁止小凹坑',
+    'rose-bridge': '玫瑰图必经桥连通',
+    'rose-narrow-exit': '玫瑰窗窄口分工逃逸',
+    'solitude-owner': '独居格唯一归属',
+    'area-budget': '全局剩余面积预算',
+    'size-full': '区域满额封口',
+    'merge-conflict': '并区冲突画界',
+    'forced-exit': '唯一扩展出口',
+    'reach-exact': '可达格悉数吞并',
+    'reach-bridge': '可达必经桥边连通',
+    'shape-place': '候选形状共同交集',
+    lookahead: '一步试探矛盾',
+    bifurcation: '假设反证（分支排除）',
+    'complete-search': '高阶试探收束',
+  },
+  en: {
+    'fixed-wall': 'Given Border',
+    'marker-wall': 'Marker Border',
+    'same-symbol': 'Same-Symbol Separation',
+    'one-symbol': 'Single-Symbol Separation',
+    'pocket-indivisible': 'Indivisible Pocket Merge',
+    'pocket-exit': 'Single-Exit Pocket Merge',
+    'pocket-count': 'Pocket Feasibility & Remainder',
+    'boxy-fill': 'Rectangular Inner Corner',
+    'boxy-unique-owner': 'Unique Rectangle Owner',
+    palisade: 'Palisade Clue',
+    compass: 'Compass Span Bound',
+    'compass-reach': 'Compass Reach Envelope',
+    'fence-comp': 'Fence Geometry Completion',
+    'fence-deadend': 'Fence Dead-End Exclusion',
+    'shape-bank-geom': 'Shape-Bank Common Geometry',
+    'mismatch-count': 'Small-Shape Inventory',
+    'mingle-merge': 'Mingle Forced Merge',
+    bricky: 'Bricky Three-Wall Exit',
+    'bricky-size-sep': 'Bricky Diagonal Parity',
+    'bricky-loopy': 'Two-Size No-Branch Corner',
+    loopy: 'Loopy Even Vertex Parity',
+    'loopy-parity': 'Loopy Bicolor Parity',
+    'loopy-corner': 'Loopy Concave-Corner Chain',
+    'loopy-no-cross': 'Loopy No-Cross Diagonal',
+    'loopy-fence': 'Loopy Fence Parity',
+    watchtower: 'Watchtower Extreme Sight',
+    'watchtower-local': 'Watchtower Local Partition',
+    'two-region-diagonal': 'Two-Region Checkerboard Ban',
+    'two-region-boundary': 'Two-Region Boundary Arcs',
+    'difference-domain': 'Difference Domain & Parity',
+    'nonboxy-cavity': 'Non-Boxy Cavity Exclusion',
+    'rose-bridge': 'Rose Required Bridge',
+    'rose-narrow-exit': 'Rose Narrow-Exit Escape',
+    'solitude-owner': 'Solitude Unique Owner',
+    'area-budget': 'Global Area Budget',
+    'size-full': 'Full Region Closure',
+    'merge-conflict': 'Merge Conflict Border',
+    'forced-exit': 'Forced Single Exit',
+    'reach-exact': 'Exact Reach Envelope',
+    'reach-bridge': 'Required Reach Bridge',
+    'shape-place': 'Shape Placement Overlap',
+    lookahead: 'One-Step Lookahead',
+    bifurcation: 'Contradiction (Bifurcation)',
+    'complete-search': 'Deep Search Reduction',
+  },
+  ko: {
+    'fixed-wall': '주어진 경계선',
+    'marker-wall': '표식 경계선',
+    'same-symbol': '같은 기호 분리',
+    'one-symbol': '단일 기호 분리',
+    'pocket-indivisible': '분할 불가능 주머니 합치기',
+    'pocket-exit': '단일 출구 작은 주머니 합치기',
+    'pocket-count': '고립 영역 넓이 판별',
+    'boxy-fill': '직사각형 모서리 채우기',
+    'boxy-unique-owner': '유일 직사각형 주인',
+    palisade: '울타리 숫자',
+    compass: '나침반 방향 제한',
+    'compass-reach': '나침반 최소 도달 범위',
+    'fence-comp': '울타리 모양 완성',
+    'fence-deadend': '삼면 막힌 울타리 배제',
+    'shape-bank-geom': '도형 창고 공통 기하 제한',
+    'mismatch-count': '작은 모양 재고 소진',
+    'mingle-merge': '같은 모양 회피 합치기',
+    bricky: '네 갈래 벽 방지 출구',
+    'bricky-size-sep': '벽돌 대각선 넓이 연결',
+    'bricky-loopy': '두 넓이 삼거리 금지',
+    loopy: '고리 꼭짓점 짝수 규칙',
+    'loopy-parity': '고리 흑백 홀짝 색칠',
+    'loopy-corner': '오목 모서리 대각선 전달',
+    'loopy-no-cross': '네 갈래 교차 금지',
+    'loopy-fence': '고리 울타리 홀짝 연결',
+    watchtower: '감시탑 극값 경계',
+    'watchtower-local': '감시탑 주변 분할',
+    'two-region-diagonal': '두 구역 2×2 체크 금지',
+    'two-region-boundary': '두 구역 테두리 단일 구간',
+    'difference-domain': '차이 단서 가능 넓이 압축',
+    'nonboxy-cavity': '비직사각형 작은 틈 금지',
+    'rose-bridge': '장미창 필수 연결 다리',
+    'rose-narrow-exit': '좁은 출구 기호 분담',
+    'solitude-owner': '독거 칸 유일 기호 주인',
+    'area-budget': '남은 전체 넓이 예산',
+    'size-full': '넓이 충족 구역 닫기',
+    'merge-conflict': '합치기 충돌 경계선',
+    'forced-exit': '유일 확장 출구',
+    'reach-exact': '도달 가능 칸 전부 포함',
+    'reach-bridge': '도달 하한 필수 연결 다리',
+    'shape-place': '허용 모양 공통 교집합',
+    lookahead: '한 수 앞 모순 확인',
+    bifurcation: '가정 후 모순 배제',
+    'complete-search': '탐색 기반 단계 좁히기',
+  },
+};
+
+const TECHNIQUE_REASONS: Record<WalkthroughLang, Record<string, string>> = {
+  zh: {
+    'fixed-wall': '棋盘既定边线直接构成不可跨越的区域边界。',
+    'marker-wall': '边线上的规则标记要求此处必须为边界。',
+    'same-symbol': '同一区域内不允许包含该组相同条件，因此在两者之间画上边界。',
+    'one-symbol': '每个区域至多容纳一个该类核心线索，两枚线索不能合并进同一区域。',
+    'pocket-indivisible': '该封闭口袋无法拆成两个及以上满足面积下限的合法区域，因此内部全部格子同属一区。',
+    'pocket-exit': '仅有一个出口的小口袋总格数不超过最小所需面积，内部无法再拆分而必须整体合并。',
+    'pocket-count': '若不保持连通或错误切分，该侧封闭口袋的剩余格数无法合法拼成完整区域。',
+    'boxy-fill': '全盘均为矩形区域：当 L 形拐角三格同属一区时，内侧第 4 格必须连通以补成矩形。',
+    'boxy-unique-owner': '覆盖此格所需的矩形范围唯一，因此通往唯一主人的路径必须连通。',
+    palisade: '栅栏数字指明了该格四条边上的确切边界数量，其余方向随之确定。',
+    compass: '指南针方向计数限制了区域向该侧的曼哈顿跨度上限，超界边线必须封死。',
+    'compass-reach': '为满足指南针指定方向上的格数需求，区域必须穿过当前唯一的必经边。',
+    'fence-comp': '旋转或镜像比对围栏朝向后，这些边的界/通状态被唯一锁定。',
+    'fence-deadend': '两枚三面封闭的格只能作为末梢死胡同各自连接更大区域，绝不能直接对连成 2 格封闭区。',
+    'shape-bank-geom': '结合整个形状池的共有几何上限（禁止 2×2 或最大直段长度），此处必须设为边界。',
+    'mismatch-count': '较小形状（如 1 格或 2 格）的配额已用尽或无合法新组合，禁止该区域就此封闭。',
+    'mingle-merge': '相邻两个局部区域若在此处隔开则会形成同形接触，违反相异规则，因此必须合并。',
+    bricky: '砖墙规则禁止任一格点四面皆为边界：已有 3 条墙汇聚于此顶点，第 4 条边必须打通。',
+    'bricky-size-sep': '结合砖墙与差色规则，当同点斜对格满足面积或边界约束时，必须斜向或侧向连通。',
+    'bricky-loopy': '全盘仅允许两种面积且构环时，边界不可出现 3 度分叉，因此该顶点剩余边直接确定。',
+    loopy: '环纹要求每个顶点处的边界数为偶数（0、2 或 4），此顶点的奇偶余数直接决定最后一条边。',
+    'loopy-parity': '将闭环内外做黑白二染色后，同色区域不可直接跨环相邻，由此判定跨色边状态。',
+    'loopy-corner': '利用凹角顶点的色块传递性质，斜对格颜色或边界关系在此被锁定。',
+    'loopy-no-cross': '全局禁止“井字四交错”构型，因此这组斜对边界不能同时取成黑白交错状态。',
+    'loopy-fence': '结合围栏数字与黑白色块分布，该格四邻的颜色分配只剩一种解，对应边界随之确定。',
+    watchtower: '瞭望塔周围共触及的可见格块限制了可分割的区域数，极值情况下四边状态立即确定。',
+    'watchtower-local': '枚举瞭望塔四周 4 格在不破坏交错条件下的局部划分，唯一可行的边界配置即此步推理。',
+    'two-region-diagonal': '全局只有两块区域时，任何 2×2 田字都不可能出现双区域交替的棋盘格模式。',
+    'two-region-boundary': '全局只有两块区域时，外框上的边界交替段数受全局拓扑限制，迫使该边确定。',
+    'difference-domain': '根据差值边两端的合法面积域与奇偶关系推演（AC-3 域收缩），这条边唯一可行。',
+    'nonboxy-cavity': '所有区域均不能为矩形，因此禁止把这处小凹坑（或孤立角落）切分封闭。',
+    'rose-bridge': '断开此边会使该区域无法接触全套必需符号，它是保持符号可达的唯一桥边。',
+    'rose-narrow-exit': '通过仅有窄口与外界相连的瓶颈时，各成员区域需分走各自符号出口，不能半途截断。',
+    'solitude-owner': '独居格只能依附于唯一可到达且兼容的核心符号，通向它的必经路径得以确立。',
+    'area-budget': '当前未封口区域的最小面积总和恰好耗尽剩余可用格数，互斥区域间必须画界。',
+    'size-full': '该区域已达到允许的最大面积，所有其余未定开口均须立墙封口。',
+    'merge-conflict': '若打通此边并将两侧合并，新区域会立即触发面积、形状或邻居冲突，故此处必为边界。',
+    'forced-exit': '该区域尚未满足最小面积需求，而此处已是其唯一能够继续扩展的出口。',
+    'reach-exact': '将当前所有可达格全部算入也刚好等于所需下限，因此必经之格都必须并入本区。',
+    'reach-bridge': '一旦断开此必经桥边，该区域能触及的总格数将低于最小面积下限，故必须连通。',
+    'shape-place': '枚举此区域全部合法形状放置方案后，发现所有方案都在此边取得完全一致的结论。',
+    lookahead: '若假设此边取相反状态，单轮规则传播就会立刻导出明显矛盾，因此当前选择必然成立。',
+    bifurcation: '假设此边取反并沿逻辑链推演，在较短步数内即触及僵局与矛盾，故原边必定成立。',
+    'complete-search': '纯局部技巧暂已用尽，全局精确搜索验证此关键边状态，从而继续解锁后续连锁逻辑。',
+  },
+  en: {
+    'fixed-wall': 'This border is printed directly on the board and cannot be crossed.',
+    'marker-wall': 'An edge clue sits here, forcing this edge to stay a border.',
+    'same-symbol': 'The active rules forbid joining these two cells into one region, so separate them with a border.',
+    'one-symbol': 'Each region may hold only one clue symbol of this kind, forcing a border between the two.',
+    'pocket-indivisible': 'Any region in this pocket must exceed half its size, so it cannot split into two valid regions and fills as one.',
+    'pocket-exit': 'This single-exit pocket cannot hold a separate sub-region smaller than the required minimum, so its cells merge.',
+    'pocket-count': 'Splitting across this edge would leave a pocket whose cell count cannot form valid regions.',
+    'boxy-fill': 'Under Boxy, every region is a rectangle; three corners already belong together, so the fourth corner must join.',
+    'boxy-unique-owner': 'Only one valid rectangular owner can cover this cell, forcing the path connecting them.',
+    palisade: 'The Palisade clue fixes how many borders surround this cell, locking its adjacent edges.',
+    compass: 'The Compass direction count caps how far this region can extend; edges beyond reach must close.',
+    'compass-reach': 'To reach the required count in that Compass direction, the region must expand through this bridge edge.',
+    'fence-comp': 'Matching rotated or reflected Fence shapes leaves only one valid edge configuration here.',
+    'fence-deadend': 'Two 3-walled dead-end cells cannot join directly into an isolated 2-cell cap without breaking connectivity.',
+    'shape-bank-geom': 'No allowed shape in the bank permits a 2×2 block or straight run exceeding this span, forcing a border.',
+    'mismatch-count': 'Smaller polyomino shapes are exhausted under Mismatch, so this component cannot seal off prematurely.',
+    'mingle-merge': 'Leaving a border here would force two identical shapes to touch; Mingle requires merging them.',
+    bricky: 'Bricky forbids four walls meeting at one vertex. With three walls present, the fourth edge must join.',
+    'bricky-size-sep': 'Combining Bricky with Size Separation forces diagonally linked regions to connect safely.',
+    'bricky-loopy': 'With only two allowed areas forming closed loops, vertices avoid 3-way junctions, fixing this edge.',
+    loopy: 'Loopy requires an even number of walls at every vertex; parity forces the remaining edge.',
+    'loopy-parity': 'Two-coloring loops inside vs outside determines whether adjacent cells share the same parity region.',
+    'loopy-corner': 'At this concave corner, parity color propagates diagonally across the vertex to settle the edge.',
+    'loopy-no-cross': 'Two-color checkerboard crossings at a vertex are forbidden, forcing this corner pair to align.',
+    'loopy-fence': 'Matching the Fence border pattern against loop parity coloring leaves only one valid edge state.',
+    watchtower: 'The Watchtower count around this vertex hits an extreme bound, directly forcing these edges.',
+    'watchtower-local': 'Analyzing all valid 4-cell partitions around this Watchtower vertex eliminates impossible border patterns.',
+    'two-region-diagonal': 'When only two global regions exist, no 2×2 block can form an alternating checkerboard.',
+    'two-region-boundary': 'With only two global regions, frame perimeter connectivity restricts how borders cross the outside ring.',
+    'difference-domain': 'Narrowing discrete area domains and parity across Difference clues resolves this edge.',
+    'nonboxy-cavity': 'Under Non-Boxy, no region may be a rectangle; sealing this small pocket would trap a forbidden rectangle or 1–2 cell cavity.',
+    'rose-bridge': 'This edge is a bridge required for the region to reach a missing Rose symbol.',
+    'rose-narrow-exit': 'Through a narrow bottleneck, competing Rose components must claim separate exits without cutting each other off.',
+    'solitude-owner': 'This cell can only belong to one reachable symbol owner under Solitude.',
+    'area-budget': 'Remaining global cell area tightly equals active region minimums, forbidding wasteful merges.',
+    'size-full': 'This component already reached its exact maximum area, so all remaining open exits must close as borders.',
+    'merge-conflict': 'Joining these two components would immediately violate area, shape, or neighbor rules, forcing a border.',
+    'forced-exit': 'This region still needs more cells and has only one open exit left to grow through.',
+    'reach-exact': 'The entire reachable envelope is just enough to satisfy the area lower bound, so all reachable bridges must join.',
+    'reach-bridge': 'Closing this bridge edge would cut the reachable area below the required minimum size, so it must join.',
+    'shape-place': 'Checking every legal polyomino placement shows all surviving layouts agree on this edge.',
+    lookahead: 'Flipping this edge triggers an immediate contradiction within one propagation pass.',
+    bifurcation: 'Assuming the opposite state leads a short hypothetical chain straight to contradiction.',
+    'complete-search': 'Direct local deductions are exhausted here; global exact search pins this edge and unlocks further logic.',
+  },
+  ko: {
+    'fixed-wall': '처음부터 퍼즐에 주어진 경계선입니다.',
+    'marker-wall': '변 위 단서 표식으로 인해 경계선이 고정됩니다.',
+    'same-symbol': '같은 조건 칸끼리는 한 구역으로 합칠 수 없어 경계를 긋습니다.',
+    'one-symbol': '한 구역에는 핵심 기호가 하나만 들어갈 수 있어 두 기호 사이를 나눕니다.',
+    'pocket-indivisible': '이 주머니 속 어떤 구역도 주머니 절반보다 커야 하므로 둘 이상으로 나뉠 수 없어 전체가 하나로 채워집니다.',
+    'pocket-exit': '유일한 출구를 가진 이 주머니는 최소 넓이 이하라 내부가 나뉠 수 없으므로 한 구역으로 합쳐집니다.',
+    'pocket-count': '이 변을 잘못 막으면 고립된 빈칸 수가 가능한 구역 넓이 조건과 맞지 않게 됩니다.',
+    'boxy-fill': '직사각형 규칙에서 세 귀퉁이가 같으면 안쪽 네 번째 칸도 반드시 연결되어야 합니다.',
+    'boxy-unique-owner': '이 칸을 덮을 수 있는 직사각형 주인이 하나뿐이므로 연결 경로가 확정됩니다.',
+    palisade: '울타리 숫자가 주변 경계선 개수를 정해주어 남은 변이 바로 결정됩니다.',
+    compass: '나침반 방향 숫자가 최대 뻗어 나갈 범위를 제한하여 벗어나는 변을 막습니다.',
+    'compass-reach': '나침반이 요구하는 방향 칸 수를 채우려면 이 필수 연결선을 지나야 합니다.',
+    'fence-comp': '회전과 반사를 고려해 울타리 모양을 맞추면 이 변의 상태가 하나로 정해집니다.',
+    'fence-deadend': '삼면이 막힌 두 칸을 서로 이으면 고립된 2칸 막다른 구역이 되므로 이어질 수 없습니다.',
+    'shape-bank-geom': '도형 창고 전체가 공유하는 2×2 금지 또는 최대 직선 길이 제한에 따라 이 변이 경계선으로 확정됩니다.',
+    'mismatch-count': '작은 모양들이 이미 쓰였기 때문에 이 구역은 더 작은 모양으로 닫을 수 없습니다.',
+    'mingle-merge': '여기를 막으면 같은 모양 두 구역이 맞닿아 규칙에 어긋나므로 합쳐야 합니다.',
+    bricky: '한 꼭짓점에 경계선 넷이 모일 수 없으므로 이미 벽 세 개가 모인 남은 변은 이어집니다.',
+    'bricky-size-sep': '벽돌 규칙과 차이화 규칙이 결합해 대각선 칸들의 연결 여부가 정해집니다.',
+    'bricky-loopy': '두 넓이 고리 조건에서는 삼거리 경계 분기가 금지되어 남은 변이 결정됩니다.',
+    loopy: '고리 규칙상 꼭짓점마다 경계선 수가 짝수여야 하므로 남은 변이 결정됩니다.',
+    'loopy-parity': '고리 안팎을 흑백으로 칠하면 같은 색끼리만 인접할 수 있어 이 변이 정해집니다.',
+    'loopy-corner': '오목 모서리 꼭짓점을 따라 대각선 색칠 정보가 전달되어 변이 결정됩니다.',
+    'loopy-no-cross': '네 갈래 흑백 교차 배치는 불가능하므로 모서리 쌍이 정렬됩니다.',
+    'loopy-fence': '울타리 변 패턴과 고리 홀짝 색칠을 비교하면 가능한 경우가 하나뿐입니다.',
+    watchtower: '감시탑이 바라보는 구역 수가 극값에 도달해 인접 변이 즉시 결정됩니다.',
+    'watchtower-local': '감시탑 주변 4칸의 가능한 분할을 확인하면 이 배치가 유일하게 가능합니다.',
+    'two-region-diagonal': '전체가 두 구역뿐일 때 2×2 격자 교차(체크무늬)는 만들 수 없습니다.',
+    'two-region-boundary': '전체가 두 구역뿐일 때 바깥 테두리 구간 연결 제약으로 이 변이 정해집니다.',
+    'difference-domain': '차이 단서로 가능한 넓이 집합과 홀짝 조건을 좁히면 이 변이 확정됩니다.',
+    'nonboxy-cavity': '모든 구역이 직사각형이면 안 되므로 작은 틈이나 1~2칸 모서리를 막아 고립시킬 수 없습니다.',
+    'rose-bridge': '이 변을 막으면 필요한 기호 칸에 닿을 수 없으므로 반드시 이어져야 하는 다리입니다.',
+    'rose-narrow-exit': '좁은 병목 출구마다 각 기호 구역이 나누어 빠져나가야 합니다.',
+    'solitude-owner': '독거 칸이 도달하여 속할 수 있는 기호 주인이 단 하나뿐입니다.',
+    'area-budget': '남은 전체 칸 수가 활성 구역 최소 넓이 합과 같아 불필요한 합치기를 막습니다.',
+    'size-full': '이미 최대 넓이를 채웠으므로 열려 있는 나머지 변은 모두 경계선으로 닫힙니다.',
+    'merge-conflict': '양쪽을 합치면 넓이·모양·인접 규칙에 즉시 위배되므로 경계선이 됩니다.',
+    'forced-exit': '더 커져야 하는 구역에 남은 확장 출구가 이 한 곳뿐입니다.',
+    'reach-exact': '도달 가능한 모든 칸을 다 합쳐야 하한 넓이를 채우므로 전부를 포함해야 합니다.',
+    'reach-bridge': '이 다리 변을 막으면 도달 가능한 넓이가 최소 필요 넓이보다 줄어들므로 반드시 이어져야 합니다.',
+    'shape-place': '가능한 모든 모양 배치를 놓아 보아도 이 변의 결론이 모두 일치합니다.',
+    lookahead: '반대로 놓아 보면 한 단계 만에 규칙 모순이 발생해 현재 선택이 확정됩니다.',
+    bifurcation: '반대로 가정해 짧게 따라가면 모순에 부딪히므로 원래 값이 참입니다.',
+    'complete-search': '국소 추론이 소진되어 전역 탐색으로 이 핵심 변을 확정하고 다음 논리를 엽니다.',
+  },
+};
+
+function formatCoord(g: Grid, cell: number): string {
+  const [x, y] = cellXY(g, cell);
+  return `R${y + 1}C${x + 1}`;
+}
+
+function summarizeChanges(
+  lang: WalkthroughLang,
+  g: Grid,
+  changes: WalkthroughEdgeChange[],
+): { actionLabel: string; coordsText: string } {
+  let walls = 0;
+  let joins = 0;
+  const coords: string[] = [];
+  for (const ch of changes) {
+    if (ch.value === WALL) walls++;
+    else joins++;
+    if (coords.length < 3) {
+      const a = formatCoord(g, g.edgeA[ch.edge]);
+      const b = formatCoord(g, g.edgeB[ch.edge]);
+      coords.push(`${a}–${b}`);
+    }
+  }
+  const suffix = changes.length > 3 ? '…' : '';
+  const coordsText = `${coords.join(', ')}${suffix}`;
+
+  if (lang === 'zh') {
+    const parts: string[] = [];
+    if (walls) parts.push(`画边界 ×${walls}`);
+    if (joins) parts.push(`连成同区 ×${joins}`);
+    return { actionLabel: parts.join('、'), coordsText };
+  }
+  if (lang === 'ko') {
+    const parts: string[] = [];
+    if (walls) parts.push(`경계선 ${walls}개`);
+    if (joins) parts.push(`연결 ${joins}개`);
+    return { actionLabel: parts.join(' · '), coordsText };
+  }
+  const parts: string[] = [];
+  if (walls) parts.push(`Draw ${walls} ${walls === 1 ? 'border' : 'borders'}`);
+  if (joins) parts.push(`Join ${joins} ${joins === 1 ? 'edge' : 'edges'}`);
+  return { actionLabel: parts.join(' & '), coordsText };
+}
+
+const RULE_LABELS: Record<WalkthroughLang, Record<string, string>> = {
+  zh: {
+    core: '基础面积与形状规则',
+    rose: '玫瑰窗规则',
+    solitude: '独居规则',
+    boxy: '方块矩形规则',
+    nonBoxy: '非方块规则',
+    inequality: '大小不等号规则',
+    difference: '面积差值规则',
+    mingle: '相邻异形（混合）规则',
+    match: '全盘同形规则',
+    mismatch: '全盘异形规则',
+    palisade: '围栏数字规则',
+    bricky: '砖墙禁四壁规则',
+    loopy: '环纹偶度规则',
+    watchtower: '瞭望塔计数规则',
+    fenceShape: '旋转栅栏规则',
+    compass: '罗盘计数规则',
+    'two-region': '全局双区域拓扑规则',
+    'conflict-edge': '强制连边/画界冲突',
+    verify: '终盘规则校验不通过',
+    rule: '规则传播矛盾',
+  },
+  en: {
+    core: 'Core area & shape rules',
+    rose: 'Rose Window rules',
+    solitude: 'Solitude rules',
+    boxy: 'Boxy rectangle rules',
+    nonBoxy: 'Non-Boxy rules',
+    inequality: 'Inequality rules',
+    difference: 'Difference rules',
+    mingle: 'Mingle Shape rules',
+    match: 'Match rules',
+    mismatch: 'Mismatch rules',
+    palisade: 'Palisade rules',
+    bricky: 'Bricky 4-wall rule',
+    loopy: 'Loopy vertex parity rule',
+    watchtower: 'Watchtower count rules',
+    fenceShape: 'Fence Shape rules',
+    compass: 'Compass count rules',
+    'two-region': 'Two-region topology rule',
+    'conflict-edge': 'Forced edge contradiction',
+    verify: 'Final solution verification failure',
+    rule: 'Rule propagation contradiction',
+  },
+  ko: {
+    core: '기본 넓이·도형 규칙',
+    rose: '장미창 규칙',
+    solitude: '유일 기호 규칙',
+    boxy: '사각틀 규칙',
+    nonBoxy: '비직사각형 규칙',
+    inequality: '부등호 크기 규칙',
+    difference: '넓이 차이 규칙',
+    mingle: '어우러진 모양 규칙',
+    match: '전체 일치 규칙',
+    mismatch: '전체 불일치 규칙',
+    palisade: '울타리 숫자 규칙',
+    bricky: '네 갈래 벽 금지 규칙',
+    loopy: '고리 꼭짓점 짝수 규칙',
+    watchtower: '감시탑 개수 규칙',
+    fenceShape: '울타리 회전 규칙',
+    compass: '나침반 방향 규칙',
+    'two-region': '두 구역 연결 규칙',
+    'conflict-edge': '모순된 변 충돌',
+    verify: '최종 규칙 검증 실패',
+    rule: '규칙 전파 모순',
+  },
+};
+
+function edgePairText(g: Grid, edge: number): string {
+  return `${formatCoord(g, g.edgeA[edge])}–${formatCoord(g, g.edgeB[edge])}`;
+}
+
+function edgeActionText(lang: WalkthroughLang, ch: WalkthroughEdgeChange): string {
+  if (lang === 'zh') return ch.value === WALL ? '画边界' : '连成同区';
+  if (lang === 'ko') return ch.value === WALL ? '경계선 긋기' : '같은 구역으로 연결';
+  return ch.value === WALL ? 'border' : 'join';
+}
+
+export function explainContradictionChain(
+  chain: ContradictionChain,
+  _puzzle: Puzzle,
+  g: Grid,
+  lang: WalkthroughLang,
+): ContradictionChainExplanation {
+  const names = TECHNIQUE_NAMES[lang];
+  const ruleNames = RULE_LABELS[lang];
+  const assumePair = edgePairText(g, chain.assumption.edge);
+  const conclPair = edgePairText(g, chain.conclusion.edge);
+  const conflictTarget = chain.conflictEdges.length
+    ? chain.conflictEdges.slice(0, 2).map((fe) => edgePairText(g, fe.edge)).join(', ')
+    : assumePair;
+  const conflictLabel = ruleNames[chain.conflictRule] ?? names[chain.conflictRule] ?? chain.conflictRule;
+
+  const assumptionText =
+    lang === 'zh'
+      ? `假设 ${assumePair} 取「${edgeActionText(lang, chain.assumption)}」`
+      : lang === 'ko'
+        ? `가정: ${assumePair} 변을 '${edgeActionText(lang, chain.assumption)}'로 두기`
+        : `Assume ${assumePair} is a ${edgeActionText(lang, chain.assumption)}`;
+
+  const subSteps = chain.steps.map((s) => {
+    const tName = names[s.technique] ?? s.technique;
+    const { actionLabel, coordsText } = summarizeChanges(lang, g, s.deducedEdges);
+    const detail =
+      lang === 'zh'
+        ? `${tName}：${actionLabel}（${coordsText}）`
+        : lang === 'ko'
+          ? `${tName}: ${actionLabel} (${coordsText})`
+          : `${tName}: ${actionLabel} at ${coordsText}`;
+    return { title: tName, detail };
+  });
+
+  const conflictText =
+    lang === 'zh'
+      ? `矛盾：在 ${conflictTarget} 处违反了「${conflictLabel}」`
+      : lang === 'ko'
+        ? `모순: ${conflictTarget} 부근에서 '${conflictLabel}'에 위배됨`
+        : `Contradiction: violates ${conflictLabel} around ${conflictTarget}`;
+
+  const conclusionText =
+    lang === 'zh'
+      ? `结论：原假设不成立，因此 ${conclPair} 必须「${edgeActionText(lang, chain.conclusion)}」`
+      : lang === 'ko'
+        ? `결론: 가정이 모순이므로 ${conclPair} 변은 반드시 '${edgeActionText(lang, chain.conclusion)}'여야 합니다`
+        : `Conclusion: assumption fails, so ${conclPair} must be a ${edgeActionText(lang, chain.conclusion)}`;
+
+  return { assumptionText, subSteps, conflictText, conclusionText };
+}
+
+export function explainWalkthroughStep(
+  step: WalkthroughStep,
+  puzzle: Puzzle,
+  g: Grid,
+  lang: WalkthroughLang,
+): WalkthroughExplanation {
+  const names = TECHNIQUE_NAMES[lang];
+  const reasons = TECHNIQUE_REASONS[lang];
+  const title = names[step.technique] ?? step.technique;
+  const reason = reasons[step.technique] ?? '';
+  const { actionLabel, coordsText } = summarizeChanges(lang, g, step.deducedEdges);
+
+  if (step.contradictionChain) {
+    const ce = explainContradictionChain(step.contradictionChain, puzzle, g, lang);
+    const chainSummary = [
+      ce.assumptionText,
+      ...ce.subSteps.map((s, idx) => `${idx + 1}. ${s.detail}`),
+      ce.conflictText,
+      ce.conclusionText,
+    ].join(' → ');
+    return {
+      title,
+      actionLabel,
+      summary: chainSummary,
+      lessonId: step.lessonId,
+      chainExplanation: ce,
+    };
+  }
+
+  const locationHint =
+    step.focusVertices.length > 0
+      ? lang === 'zh'
+        ? `顶点 (${step.focusVertices[0].x}, ${step.focusVertices[0].y})｜`
+        : lang === 'ko'
+          ? `꼭짓점 (${step.focusVertices[0].x}, ${step.focusVertices[0].y}) · `
+          : `Vertex (${step.focusVertices[0].x}, ${step.focusVertices[0].y}) · `
+      : '';
+
+  const summary =
+    lang === 'zh'
+      ? `${locationHint}${reason} 位置：${coordsText}。`
+      : lang === 'ko'
+        ? `${locationHint}${reason} 위치: ${coordsText}.`
+        : `${locationHint}${reason} Target: ${coordsText}.`;
+
+  void puzzle;
+  return {
+    title,
+    actionLabel,
+    summary,
+    lessonId: step.lessonId,
+  };
+}

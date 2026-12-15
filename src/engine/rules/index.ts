@@ -4,11 +4,12 @@ import { BoxyRule, NonBoxyRule } from './boxy.ts';
 import { DifferenceRule, InequalityRule } from './compare.ts';
 import { CoreRule } from './core.ts';
 import { RoseRule } from './rose.ts';
-import { SolitudeRule } from './solitude.ts';
+import { SolitudeRule, symbolCells } from './solitude.ts';
 import type { Rule } from './rule.ts';
 import { MatchRule, MingleRule, MismatchRule, PairShapeRule, PolyominoRule, ShapeBankRule } from './shapes.ts';
 import { BrickyRule, LoopyRule, PalisadeRule, WatchtowerRule } from './topo.ts';
 import { AreaNumberRule, RangeRule, SizeSeparationRule } from './size.ts';
+import { TwoRegionRule, detectTwoRegionPair, isTwoRegionPuzzle } from './twoRegion.ts';
 import { FixedWallsRule } from './walls.ts';
 import { FenceShapeRule, CompassRule } from './foreign.ts';
 
@@ -25,45 +26,101 @@ export function buildRules(puzzle: Puzzle, grid: Grid): Rule[] {
   const an = ofType(puzzle.clues, 'areaNumber');
   if (an.length) rules.push(new AreaNumberRule(an));
   const rg = ofType(puzzle.clues, 'range');
-  if (rg.length) rules.push(new RangeRule(rg, grid));
+  let rangeRule: RangeRule | null = null;
+  if (rg.length) {
+    rangeRule = new RangeRule(rg, grid);
+    rules.push(rangeRule);
+  }
   const sb = ofType(puzzle.clues, 'shapeBank');
-  if (sb.length) rules.push(new ShapeBankRule(sb));
+  let sbRule: ShapeBankRule | null = null;
+  if (sb.length) {
+    sbRule = new ShapeBankRule(sb);
+    rules.push(sbRule);
+  }
   const po = ofType(puzzle.clues, 'polyomino');
   if (po.length) rules.push(new PolyominoRule(po));
   const ge = ofType(puzzle.clues, 'gemini');
-  if (ge.length) rules.push(new PairShapeRule('gemini', ge, grid));
   const de = ofType(puzzle.clues, 'delta');
+  if (ge.length) rules.push(new PairShapeRule('gemini', ge, grid, de));
   if (de.length) rules.push(new PairShapeRule('delta', de, grid));
   const ro = ofType(puzzle.clues, 'rose');
   if (ro.length > 1) throw new Error('only one rose clue per puzzle');
-  if (ro.length) rules.push(new RoseRule(ro[0], grid));
-  if (ofType(puzzle.clues, 'sizeSeparation').length) rules.push(new SizeSeparationRule());
-  if (ofType(puzzle.clues, 'solitude').length) rules.push(new SolitudeRule(puzzle.clues, grid));
+  const roseRule = ro.length ? new RoseRule(ro[0], grid) : null;
+  if (roseRule) rules.push(roseRule);
+  const hasSizeSep = ofType(puzzle.clues, 'sizeSeparation').length > 0;
+  if (hasSizeSep) rules.push(new SizeSeparationRule());
+  const hasSolitude = ofType(puzzle.clues, 'solitude').length > 0;
+  const solitudeRule = hasSolitude ? new SolitudeRule(puzzle.clues, grid) : null;
+  if (solitudeRule) rules.push(solitudeRule);
   const boxy = ofType(puzzle.clues, 'boxy').length > 0;
   const nonBoxy = ofType(puzzle.clues, 'nonBoxy').length > 0;
   if (boxy && nonBoxy) throw new Error('boxy and nonBoxy contradict each other');
-  if (boxy) rules.push(new BoxyRule());
-  if (nonBoxy) rules.push(new NonBoxyRule());
+
   const ineq = ofType(puzzle.clues, 'inequality');
-  if (ineq.length) rules.push(new InequalityRule(ineq, grid));
-  if (ofType(puzzle.clues, 'mingle').length) rules.push(new MingleRule());
+  const hasMingle = ofType(puzzle.clues, 'mingle').length > 0;
   const match = ofType(puzzle.clues, 'match').length > 0;
   const mismatch = ofType(puzzle.clues, 'mismatch').length > 0;
   if (match && mismatch) throw new Error('match and mismatch contradict each other');
+  const hasShapeRule = match || mismatch || hasMingle || ge.length > 0 || de.length > 0;
+
+  let ownerCells: number[] | null = null;
+  if (boxy) {
+    if (hasSolitude) ownerCells = symbolCells(puzzle.clues);
+    else if (ro.length) ownerCells = ro[0].symbols.filter((s) => s.symbol === 0).map((s) => s.cell);
+  }
+  const boxyRule = boxy ? new BoxyRule(ownerCells, hasShapeRule) : null;
+  if (boxyRule) rules.push(boxyRule);
+  if (nonBoxy) rules.push(new NonBoxyRule());
+  if (ineq.length) rules.push(new InequalityRule(ineq, grid));
+  if (hasMingle) rules.push(new MingleRule());
   if (match) rules.push(new MatchRule());
-  if (mismatch) rules.push(new MismatchRule(ofType(puzzle.clues, 'boxy').length > 0));
+  const mismatchRule = mismatch ? new MismatchRule(boxy, nonBoxy) : null;
+  if (mismatchRule) rules.push(mismatchRule);
   const fences = ofType(puzzle.clues, 'fenceShape');
-  if (fences.length) rules.push(new FenceShapeRule(fences));
+  const fenceRule = fences.length ? new FenceShapeRule(fences) : null;
+  if (fenceRule) rules.push(fenceRule);
   const compasses = ofType(puzzle.clues, 'compass');
-  if (compasses.length) rules.push(new CompassRule(compasses));
+  const compassRule = compasses.length ? new CompassRule(compasses) : null;
+  if (compassRule) rules.push(compassRule);
   const pal = ofType(puzzle.clues, 'palisade');
   if (pal.length) rules.push(new PalisadeRule(pal));
-  if (ofType(puzzle.clues, 'bricky').length) rules.push(new BrickyRule());
-  if (ofType(puzzle.clues, 'loopy').length) rules.push(new LoopyRule());
+
+  const twoRegion = isTwoRegionPuzzle(puzzle.clues, grid);
+  let twoSizes = twoRegion;
+  if (!twoSizes && (rangeRule || sbRule)) {
+    let lo = rangeRule ? rangeRule.min : 1;
+    let hi = rangeRule ? rangeRule.max : grid.activeCount;
+    if (nonBoxy) lo = Math.max(lo, 3);
+    const sbSizes = sbRule ? sbRule.regionSizes().sizes ?? null : null;
+    if (sbSizes) {
+      const allowed = sbSizes.filter((s) => s >= lo && s <= hi);
+      if (allowed.length <= 2) twoSizes = true;
+    } else if (hi - lo <= 1) {
+      twoSizes = true;
+    }
+  }
+
+  const hasBricky = ofType(puzzle.clues, 'bricky').length > 0;
+  const brickyRule = hasBricky ? new BrickyRule({ hasSizeSep, twoSizes }) : null;
+  if (brickyRule) rules.push(brickyRule);
+  if (ofType(puzzle.clues, 'loopy').length) rules.push(new LoopyRule({ noCross: hasBricky || twoRegion, fences }));
   const wt = ofType(puzzle.clues, 'watchtower');
-  if (wt.length) rules.push(new WatchtowerRule(wt, grid));
+  const watchtowerRule = wt.length ? new WatchtowerRule(wt, grid) : null;
+  if (watchtowerRule) rules.push(watchtowerRule);
   const diff = ofType(puzzle.clues, 'difference');
-  if (diff.length) rules.push(new DifferenceRule(diff, grid));
-  rules.push(new CoreRule(rules.slice()));
+  if (diff.length) rules.push(new DifferenceRule(diff, grid, hasSizeSep));
+  if (twoRegion) rules.push(new TwoRegionRule(detectTwoRegionPair(puzzle.clues, grid)));
+
+  const baseRules = rules.slice();
+  if (roseRule) roseRule.setConflictRules(baseRules);
+  if (solitudeRule) solitudeRule.setConflictRules(baseRules);
+  if (brickyRule) brickyRule.setConflictRules(baseRules);
+  if (watchtowerRule) watchtowerRule.setConflictRules(baseRules);
+  if (fenceRule) fenceRule.setConflictRules(baseRules);
+  if (compassRule) compassRule.setConflictRules(baseRules);
+  if (boxyRule) boxyRule.setConflictRules(baseRules);
+  if (mismatchRule) mismatchRule.setConflictRules(baseRules);
+
+  rules.push(new CoreRule(baseRules));
   return rules;
 }

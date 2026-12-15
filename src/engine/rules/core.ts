@@ -111,7 +111,20 @@ export class CoreRule implements Rule {
 
   /** composable[s] = a pocket of s cells can be filled by whole regions; null when nothing bounds region areas */
   private composable: Uint8Array | null | undefined;
+  private canSplit: Uint8Array | null = null;
+  private globalMinSize = 1;
   private singleSize = false;
+  private exactModCache = new Map<number, Uint8Array>();
+
+  private exactModTable(cells: number, sz: number): Uint8Array {
+    let ok = this.exactModCache.get(sz);
+    if (!ok || ok.length !== cells + 1) {
+      ok = new Uint8Array(cells + 1);
+      for (let s = 0; s <= cells; s += sz) ok[s] = 1;
+      this.exactModCache.set(sz, ok);
+    }
+    return ok;
+  }
 
   private buildComposable(cells: number): void {
     let lo = 1;
@@ -136,12 +149,16 @@ export class CoreRule implements Rule {
     }
     if (!any) {
       this.composable = null;
+      this.canSplit = null;
+      this.globalMinSize = 1;
       return;
     }
     const allowed: number[] = [];
     for (let x = lo; x <= hi; x++) if (sizeSets.every((set) => set.includes(x))) allowed.push(x);
     this.singleSize = allowed.length === 1;
+    this.globalMinSize = allowed.length ? allowed[0] : cells + 1;
     const ok = new Uint8Array(cells + 1);
+    const split = new Uint8Array(cells + 1);
     ok[0] = 1;
     let allOk = true;
     for (let s = 1; s <= cells; s++) {
@@ -149,24 +166,64 @@ export class CoreRule implements Rule {
         const a = allowed[i];
         if (a <= s && ok[s - a]) {
           ok[s] = 1;
-          break;
+          if (a < s) {
+            split[s] = 1;
+            break;
+          }
         }
       }
       if (!ok[s]) allOk = false;
     }
     this.composable = allOk ? null : ok;
+    this.canSplit = split;
   }
 
   /**
-   * Bridges of the graph of cells joined by non-wall edges: an unknown bridge
-   * made a wall would cut its side off as a pocket, which whole regions must
-   * then fill exactly. A walled-off area whose count cannot be filled is a
-   * contradiction.
+   * Pocket topology & size analysis on connected components of non-WALL edges:
+   *  - `pocket-count`: bridge whose cut leaves an un-fillable pocket side -> join
+   *  - `pocket-indivisible`: pocket that cannot split into >=2 legal regions (e.g.
+   *    pocket size N where every region must have area > floor(N/2)) -> join all internal edges
+   *  - `pocket-exit`: single-exit pocket/subtree of size s <= minRequiredArea -> join interior
+   *    (and exit bridge when s < minRequiredArea).
    */
   private pockets(state: State, push: (e: number, v: 1 | 2, t: string, tier: number) => void): boolean {
     if (this.composable === undefined) this.buildComposable(state.grid.cells);
-    const ok = this.composable;
-    if (!ok) return true;
+    let ok = this.composable;
+    let canSplit = this.canSplit;
+    let globalMin = this.globalMinSize;
+    let tier = this.singleSize ? 1 : 2;
+    for (let i = 0; i < this.rules.length; i++) {
+      const r = this.rules[i] as Rule & { currentExactSize?: () => number | null };
+      const exact = r.currentExactSize?.();
+      if (exact && exact > 1) {
+        const modOk = this.exactModTable(state.grid.cells, exact);
+        if (!ok) {
+          ok = modOk;
+        } else {
+          const combined = new Uint8Array(ok.length);
+          for (let s = 0; s < ok.length; s++) combined[s] = ok[s] & modOk[s];
+          ok = combined;
+        }
+        if (exact > globalMin) globalMin = exact;
+        const modSplit = new Uint8Array(state.grid.cells + 1);
+        for (let s = 2 * exact; s <= state.grid.cells; s += exact) {
+          if (!canSplit || canSplit[s]) modSplit[s] = 1;
+        }
+        canSplit = modSplit;
+        tier = 2;
+      }
+    }
+    let hasAnyLoGt1 = globalMin > 1;
+    if (!hasAnyLoGt1 && ok === null) {
+      for (const comp of state.comps.values()) {
+        if (comp.lo >= 2) {
+          hasAnyLoGt1 = true;
+          break;
+        }
+      }
+    }
+    if (!ok && !hasAnyLoGt1) return true;
+
     const g = state.grid;
     const scratch = scratchFor(g);
     const disc = scratch.pDisc;
@@ -177,19 +234,48 @@ export class CoreRule implements Rule {
     const stackPE = scratch.pStackPE;
     const bridgeE = scratch.pBridgeE;
     const bridgeChild = scratch.pBridgeChild;
+    const tin = scratch.pTin;
+    const tout = scratch.pTout;
+    const subMinLo = scratch.pSubMinLo;
+    const pocketOrder = scratch.pOrder;
+    const inPocket = scratch.pInPocket;
     disc.fill(-1);
-    const tier = this.singleSize ? 1 : 2;
     let time = 0;
+    let pocketStamp = scratch.pStamp;
+    const compById = state.compById;
+    const compOf = state.compOf;
+
     for (let root = 0; root < g.cells; root++) {
       if (!g.active[root] || disc[root] >= 0) continue;
+      if (pocketStamp >= 0x7fffffff) {
+        inPocket.fill(0);
+        pocketStamp = 0;
+      }
+      pocketStamp++;
+      scratch.pStamp = pocketStamp;
+
+      let pLen = 0;
+      const rootLo = compById[compOf[root]]!.lo;
+      const rootHi = compById[compOf[root]]!.hi;
+      let minLoInPocket = rootLo;
+      let maxLoInPocket = rootLo;
+      let minHiInPocket = rootHi;
+      let hasUnknownInPocket = false;
+
       let sp = 0;
       stackU[0] = root;
       stackI[0] = 0;
       stackPE[0] = -1;
       sp = 1;
+      const rootDisc = time;
       disc[root] = low[root] = time++;
+      tin[root] = pLen;
+      pocketOrder[pLen++] = root;
+      inPocket[root] = pocketStamp;
       sub[root] = 1;
+      subMinLo[root] = rootLo;
       let bc = 0;
+
       while (sp > 0) {
         const top = sp - 1;
         const u = stackU[top];
@@ -199,10 +285,19 @@ export class CoreRule implements Rule {
           stackI[top] = ei + 1;
           const e = es[ei];
           if (e === stackPE[top] || state.edge[e] === WALL) continue;
+          if (state.edge[e] === UNKNOWN) hasUnknownInPocket = true;
           const v = otherCell(g, e, u);
           if (disc[v] < 0) {
             disc[v] = low[v] = time++;
+            tin[v] = pLen;
+            pocketOrder[pLen++] = v;
+            inPocket[v] = pocketStamp;
+            const vComp = compById[compOf[v]]!;
+            if (vComp.lo < minLoInPocket) minLoInPocket = vComp.lo;
+            if (vComp.lo > maxLoInPocket) maxLoInPocket = vComp.lo;
+            if (vComp.hi < minHiInPocket) minHiInPocket = vComp.hi;
             sub[v] = 1;
+            subMinLo[v] = vComp.lo;
             stackU[sp] = v;
             stackI[sp] = 0;
             stackPE[sp] = e;
@@ -210,24 +305,110 @@ export class CoreRule implements Rule {
           } else if (disc[v] < low[u]) low[u] = disc[v];
           continue;
         }
+        tout[u] = pLen;
         sp--;
         if (sp === 0) break;
         const p = stackU[sp - 1];
         if (low[u] < low[p]) low[p] = low[u];
         sub[p] += sub[u];
+        if (subMinLo[u] < subMinLo[p]) subMinLo[p] = subMinLo[u];
         if (low[u] > disc[p]) {
           bridgeE[bc] = stackPE[top];
           bridgeChild[bc] = u;
           bc++;
         }
       }
+      void rootDisc;
+
       const total = sub[root];
-      if (!ok[total]) return false;
+      if (ok && !ok[total]) return false;
+
+      // 1. Indivisible pocket (`pocket-indivisible`):
+      // Either `total` cannot be formed by >=2 allowed sizes, OR every region inside the
+      // pocket must have area > floor(total / 2), so no cut can leave two valid pieces.
+      const effMin = Math.max(globalMin, minLoInPocket);
+      const indivisible =
+        (ok !== null && canSplit !== null && !canSplit[total]) ||
+        (total >= 2 && effMin > Math.floor(total / 2));
+      if (indivisible) {
+        if (minHiInPocket < total) return false;
+        if (hasUnknownInPocket) {
+          for (let pi = 0; pi < pLen; pi++) {
+            const c = pocketOrder[pi];
+            const es = g.adjEdge[c];
+            for (let j = 0; j < es.length; j++) {
+              const e = es[j];
+              if (state.edge[e] !== UNKNOWN) continue;
+              const o = otherCell(g, e, c);
+              if (o > c && inPocket[o] === pocketStamp) {
+                push(e, JOIN, 'pocket-indivisible', tier);
+              }
+            }
+          }
+        }
+        continue;
+      }
+
+      // 2. Cut-bridge arithmetic (`pocket-count`) & single-exit pocket lemma (`pocket-exit`)
       for (let i = 0; i < bc; i++) {
         const e = bridgeE[i];
-        if (state.edge[e] !== UNKNOWN) continue;
-        const s1 = sub[bridgeChild[i]];
-        if (!ok[s1] || !ok[total - s1]) push(e, JOIN, 'pocket-count', tier);
+        const u = bridgeChild[i];
+        const s1 = sub[u];
+        const s2 = total - s1;
+        if (state.edge[e] === UNKNOWN && ok && (!ok[s1] || !ok[s2])) {
+          push(e, JOIN, 'pocket-count', tier);
+        }
+
+        const effSubMin = Math.max(globalMin, subMinLo[u]);
+        if (s1 >= 2 && s1 <= effSubMin && hasUnknownInPocket) {
+          const uTin = tin[u];
+          const uTout = tout[u];
+          for (let pi = uTin; pi < uTout; pi++) {
+            const c = pocketOrder[pi];
+            const es = g.adjEdge[c];
+            for (let j = 0; j < es.length; j++) {
+              const ie = es[j];
+              if (state.edge[ie] !== UNKNOWN) continue;
+              const o = otherCell(g, ie, c);
+              if (o > c && inPocket[o] === pocketStamp && tin[o] >= uTin && tin[o] < uTout) {
+                push(ie, JOIN, 'pocket-exit', 2);
+              }
+            }
+          }
+        }
+        if (s1 < effSubMin && state.edge[e] === UNKNOWN) {
+          push(e, JOIN, 'pocket-exit', 2);
+        }
+
+        if (s2 <= Math.max(globalMin, maxLoInPocket)) {
+          const uTin = tin[u];
+          const uTout = tout[u];
+          let parentMin = compById[compOf[root]]!.lo;
+          for (let pi = 0; pi < pLen; pi++) {
+            if (pi >= uTin && pi < uTout) continue;
+            const lo = compById[compOf[pocketOrder[pi]]]!.lo;
+            if (lo < parentMin) parentMin = lo;
+          }
+          const effParentMin = Math.max(globalMin, parentMin);
+          if (s2 >= 2 && s2 <= effParentMin && hasUnknownInPocket) {
+            for (let pi = 0; pi < pLen; pi++) {
+              if (pi >= uTin && pi < uTout) continue;
+              const c = pocketOrder[pi];
+              const es = g.adjEdge[c];
+              for (let j = 0; j < es.length; j++) {
+                const ie = es[j];
+                if (state.edge[ie] !== UNKNOWN) continue;
+                const o = otherCell(g, ie, c);
+                if (o > c && inPocket[o] === pocketStamp && (tin[o] < uTin || tin[o] >= uTout)) {
+                  push(ie, JOIN, 'pocket-exit', 2);
+                }
+              }
+            }
+          }
+          if (s2 < effParentMin && state.edge[e] === UNKNOWN) {
+            push(e, JOIN, 'pocket-exit', 2);
+          }
+        }
       }
     }
     return true;
@@ -320,6 +501,8 @@ export class CoreRule implements Rule {
       // Walls to components we can never join + 1-hop reachability short-circuit.
       let exits = 0;
       let lastExit = -1;
+      let compatNeighborCount = 0;
+      let soleCompatNeighborId = -1;
       let directReach = size;
       if (scratch.oneHopStamp >= 0x7fffffff) {
         scratch.oneHopSeen.fill(0);
@@ -340,6 +523,8 @@ export class CoreRule implements Rule {
           lastExit = e;
           if (hopSeen[oid] !== hopStamp) {
             hopSeen[oid] = hopStamp;
+            compatNeighborCount++;
+            soleCompatNeighborId = oid;
             directReach += other.cells.length;
           }
         }
@@ -353,7 +538,15 @@ export class CoreRule implements Rule {
       }
       if (mustGrow) {
         if (exits === 0) return false;
-        if (exits === 1) push(lastExit, JOIN, 'forced-exit', 2);
+        if (exits === 1) {
+          push(lastExit, JOIN, 'forced-exit', 2);
+        } else if (compatNeighborCount === 1 && soleCompatNeighborId >= 0) {
+          for (let i = 0; i < open.length; i++) {
+            const e = open[i];
+            const oid = state.compOf[g.edgeA[e]] === comp.id ? state.compOf[g.edgeB[e]] : state.compOf[g.edgeA[e]];
+            if (oid === soleCompatNeighborId) push(e, JOIN, 'forced-exit', 2);
+          }
+        }
       }
 
       // Reachability: how many cells could this component possibly absorb?
@@ -378,6 +571,21 @@ export class CoreRule implements Rule {
                 }
               }
             }
+          }
+        }
+      }
+
+      // Single-edge bottleneck reachability (`reach-bridge`, tier 3): if blocking one
+      // compatible open edge leaves reachable area < comp.lo, that edge must join.
+      if (size < comp.lo && !dirtyIds && exits >= 2 && exits <= 6 && compatNeighborCount >= 2) {
+        for (let i = 0; i < open.length; i++) {
+          const e = open[i];
+          if (state.edge[e] !== UNKNOWN) continue;
+          const oid = state.compOf[g.edgeA[e]] === comp.id ? state.compOf[g.edgeB[e]] : state.compOf[g.edgeA[e]];
+          const other = compById[oid]!;
+          if (this.conflict(state, comp, other, scratch, cStamp, true)) continue;
+          if (this.reachable(state, comp, comp.lo, scratch, cStamp, e) < comp.lo) {
+            push(e, JOIN, 'reach-bridge', 3);
           }
         }
       }
@@ -417,8 +625,92 @@ export class CoreRule implements Rule {
         const comp = compById[ids[i]];
         if (comp && !checkComp(comp)) return false;
       }
+      if (!this.areaBudget(state, push, scratch, cStamp)) return false;
     }
     return skipPockets ? true : this.pockets(state, push);
+  }
+
+  /**
+   * area-budget (tier 3): if a clique of pairwise-conflicting components already
+   * accounts for all `grid.activeCount` cells via `sum(lo)`, every member is pinned
+   * to `hi = lo`, and any remaining component `u` can only merge into clique members
+   * compatible with it within remaining capacity.
+   */
+  private areaBudget(
+    state: State,
+    push: (e: number, v: 1 | 2, t: string, tier: number) => void,
+    scratch: Scratch,
+    cStamp: number,
+  ): boolean {
+    const g = state.grid;
+    const comps: Comp[] = [];
+    for (const comp of state.comps.values()) {
+      if (comp.lo >= 2 || comp.hi === 1) comps.push(comp);
+    }
+    if (comps.length < 2) return true;
+    comps.sort((a, b) => ((b.lo === b.hi ? 1000 : 0) + b.lo) - ((a.lo === a.hi ? 1000 : 0) + a.lo));
+
+    const clique: Comp[] = [];
+    let sumLo = 0;
+    for (let i = 0; i < comps.length; i++) {
+      const c = comps[i];
+      let ok = true;
+      for (let j = 0; j < clique.length; j++) {
+        if (!this.conflict(state, c, clique[j], scratch, cStamp)) { ok = false; break; }
+      }
+      if (ok) {
+        clique.push(c);
+        sumLo += c.lo;
+        if (sumLo > g.activeCount) return false;
+      }
+    }
+    if (clique.length < 2 || sumLo !== g.activeCount) return true;
+
+    const inClique = new Uint8Array(g.cells);
+    for (let i = 0; i < clique.length; i++) {
+      const m = clique[i];
+      inClique[m.id] = 1;
+      if (m.hi > m.lo && !state.narrow(m, m.lo, m.lo)) return false;
+    }
+
+    const compById = state.compById;
+    const compOf = state.compOf;
+    const ids = state.compIds;
+    for (let i = 0; i < ids.length; i++) {
+      const u = compById[ids[i]]!;
+      if (inClique[u.id]) continue;
+      let feasibleCount = 0;
+      let sole: Comp | null = null;
+      for (let j = 0; j < clique.length; j++) {
+        const m = compById[clique[j].id] ?? clique[j];
+        if (m.cells.length + u.cells.length > m.lo) continue;
+        if (this.conflict(state, m, u, scratch, cStamp)) continue;
+        feasibleCount++;
+        sole = m;
+        if (feasibleCount > 1) break;
+      }
+      if (feasibleCount === 0) return false;
+      if (feasibleCount === 1 && sole) {
+        if (!state.narrow(u, u.lo, sole.lo)) return false;
+        const uCells = u.cells;
+        for (let ci = 0; ci < uCells.length; ci++) {
+          const c = uCells[ci];
+          const es = g.adjEdge[c];
+          for (let ei = 0; ei < es.length; ei++) {
+            const e = es[ei];
+            if (state.edge[e] !== UNKNOWN) continue;
+            const o = otherCell(g, e, c);
+            const vid = compOf[o];
+            if (vid === u.id || vid === sole.id) continue;
+            const v = compById[vid]!;
+            if (this.conflict(state, sole, v, scratch, cStamp)) {
+              push(e, WALL, 'area-budget', 3);
+            }
+          }
+        }
+      }
+    }
+    return true;
   }
 
   /**
@@ -429,7 +721,7 @@ export class CoreRule implements Rule {
    * Returns total reachable cell count (capped once > `enough`). When equal to
    * `enough`, `scratch.reachSeen[compId] === scratch.reachStamp` marks reached comps.
    */
-  private reachable(state: State, comp: Comp, enough: number, scratch: Scratch, cStamp: number): number {
+  private reachable(state: State, comp: Comp, enough: number, scratch: Scratch, cStamp: number, blockedEdge = -1): number {
     const g = state.grid;
     if (scratch.reachStamp >= 0x7fffffff) {
       scratch.reachSeen.fill(0);
@@ -472,7 +764,7 @@ export class CoreRule implements Rule {
         const es = g.adjEdge[c];
         for (let i = 0; i < es.length; i++) {
           const e = es[i];
-          if (state.edge[e] === WALL) continue;
+          if (e === blockedEdge || state.edge[e] === WALL) continue;
           const oid = state.compOf[otherCell(g, e, c)];
           if (oid === curId || doneStamp[oid] === stamp) continue;
           const oc = compById[oid]!;
@@ -705,6 +997,12 @@ interface Scratch {
   pStackPE: Int32Array;
   pBridgeE: Int32Array;
   pBridgeChild: Int32Array;
+  pTin: Int32Array;
+  pTout: Int32Array;
+  pSubMinLo: Int32Array;
+  pOrder: Int32Array;
+  pInPocket: Int32Array;
+  pStamp: number;
 }
 const scratchCache = new WeakMap<Grid, Scratch>();
 function scratchFor(g: Grid): Scratch {
@@ -743,6 +1041,12 @@ function scratchFor(g: Grid): Scratch {
       pStackPE: new Int32Array(cells),
       pBridgeE: new Int32Array(cells),
       pBridgeChild: new Int32Array(cells),
+      pTin: new Int32Array(cells),
+      pTout: new Int32Array(cells),
+      pSubMinLo: new Int32Array(cells),
+      pOrder: new Int32Array(cells),
+      pInPocket: new Int32Array(cells),
+      pStamp: 0,
     };
     scratchCache.set(g, s);
   }

@@ -17,6 +17,7 @@ import { formatDifficultyBadge, formatStars } from './difficultyStars.ts';
 import { buildTrueRandomOptions } from './randomGenerator.ts';
 import { uniqueRuleClues } from './ruleHelp.ts';
 import { renderBeginnerTips } from './beginnerTips.ts';
+import { createWalkthroughController } from './walkthroughUi.ts';
 import { chooseBackAction, installAndroidBack, type CapacitorBridge } from './androidBack.ts';
 import { THEMES, getTheme, initTheme, setTheme } from './theme.ts';
 
@@ -145,11 +146,18 @@ function applyLanguageUi(): void {
     refreshDifficultyDisplay(current.stars, current.difficulty);
     buildRulesInfo(current.puzzle);
     buildGoalBar(current.puzzle, current.stars);
-    revealBtn.textContent = board.reveal ? M.hideSolution : M.reveal;
-    resetHint();
-    updateTimerUi();
-    if (board.reveal) setStatus(M.revealing);
-    else refreshStatus();
+    if (walkthrough.isActive()) {
+      revealBtn.textContent = M.reveal;
+      walkthrough.refreshLanguage();
+      refreshStatus();
+    } else {
+      revealBtn.textContent = board.reveal ? M.hideSolution : M.reveal;
+      resetHint();
+      updateTimerUi();
+      if (board.reveal) setStatus(M.revealing);
+      else refreshStatus();
+    }
+    if (walkthrough.isActive()) updateTimerUi();
   }
 }
 
@@ -317,6 +325,29 @@ const board = new Board($<HTMLCanvasElement>('board'), {
   onHintClear: () => {
     resetHint();
     refreshStatus();
+  },
+});
+
+const walkthrough = createWalkthroughController({
+  board,
+  panel: $('walkthrough-panel'),
+  titleEl: $('walkthrough-title'),
+  progressEl: $('walkthrough-progress'),
+  chatEl: $('walkthrough-chat'),
+  closeBtn: $<HTMLButtonElement>('walkthrough-close'),
+  firstBtn: $<HTMLButtonElement>('walkthrough-first'),
+  prevBtn: $<HTMLButtonElement>('walkthrough-prev'),
+  nextBtn: $<HTMLButtonElement>('walkthrough-next'),
+  lastBtn: $<HTMLButtonElement>('walkthrough-last'),
+  onOpenGuide: (lessonId) => {
+    renderBeginnerTips($('tips-content'), lang, current?.puzzle, lessonId);
+    returnAfterTips = null;
+    openModal(tipsDialog);
+  },
+  onStateChange: () => {
+    updateButtons();
+    refreshStatus();
+    board.layout();
   },
 });
 
@@ -1171,6 +1202,7 @@ function refreshDifficultyDisplay(stars: number, difficulty: number): void {
 }
 
 function loadPuzzle(p: Puzzle, solution: Int32Array, stars: number, difficulty: number, presetKey?: string): void {
+  walkthrough.close(true);
   const ps = new PlayerState(p);
   const key = puzzleKey(p);
   try {
@@ -1387,7 +1419,7 @@ function refreshStatus(): void {
   board.setComplete(c.done && !board.reveal && !hypothesis);
   setTimerSolved(c.done && !board.reveal && !hypothesis);
   const wasDone = !doneEl.hidden;
-  const showDone = c.done && !hypothesis;
+  const showDone = c.done && !hypothesis && !walkthrough.isActive();
   doneEl.hidden = !showDone;
   if (wasDone !== showDone) board.layout();
   if (c.done && current.presetKey && !board.reveal && !hypothesis) {
@@ -1455,7 +1487,7 @@ function updateButtons(): void {
   $<HTMLButtonElement>('clear').disabled = current.ps.isEmpty() || blocked;
   $<HTMLButtonElement>('check').disabled = blocked || errorMode.value === 'off';
   $<HTMLButtonElement>('hint').disabled = blocked;
-  revealBtn.disabled = hypothesis !== null || timerPaused;
+  revealBtn.disabled = hypothesis !== null || timerPaused || walkthrough.isActive();
   $<HTMLButtonElement>('hypothesis').disabled = hypothesis !== null || blocked;
 }
 
@@ -1531,6 +1563,17 @@ function generateTrueRandom(): void {
 }
 
 genRandomBtn.addEventListener('click', generateTrueRandom);
+
+$('done-walkthrough').addEventListener('click', () => {
+  if (!current || hypothesis || timerPaused) return;
+  const c = checkCompletion(current.engine, current.ps);
+  if (!c.done) return;
+  board.cancelInteraction();
+  resetHint();
+  board.errors = new Set();
+  board.errorEdges = new Set();
+  walkthrough.open(current.puzzle);
+});
 
 // The finished window offers the next one (same settings or another true random, fresh seed) and a share.
 $('done-new').addEventListener('click', () => {
@@ -1825,6 +1868,7 @@ document.addEventListener('keydown', (e) => {
     }
     return;
   }
+  if (!isEditable && !hasDialog && walkthrough.isActive() && walkthrough.handleKeyDown(e)) return;
   if (isEditable || hasDialog || board.reveal) return;
   if ((e.metaKey || e.ctrlKey) && !e.altKey && (key === 'z' || code === 'KeyZ')) {
     e.preventDefault();

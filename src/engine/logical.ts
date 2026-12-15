@@ -45,8 +45,97 @@ export const TIER_NAMES: Record<number, string> = {
   6: 'deep what-if',
 };
 
-/** Cost of one step at each tier, used by the difficulty score. */
-const TIER_COST: Record<number, number> = { 1: 0.1, 2: 0.25, 3: 0.5, 4: 1.0, 5: 2.0, 6: 3.5 };
+/** Tier-scaled hypothetical weights for bifurcation steps. */
+function hypoSkillWeight(tier: number): number {
+  return tier <= 4 ? 2.2 : tier === 5 ? 3.5 : 5.0;
+}
+
+/**
+ * Complexity weight per deduction technique (from `glimmith-deduction-skills.md`).
+ * More complex skills receive strictly higher weights; `difficultyScore()` combines
+ * the hardest skill needed, weighted skill work, lookahead/hypothetical effort,
+ * and general board/rule complexity.
+ */
+export const SKILL_WEIGHT: Record<string, number> = {
+  // Tier 1: Trivial / direct local facts
+  'fixed-wall': 0.05,
+  'marker-wall': 0.08,
+  'same-symbol': 0.10,
+  'one-symbol': 0.12,
+  palisade: 0.15,
+  'size-full': 0.15,
+  'boxy-fill': 0.18,
+  bricky: 0.20,
+  loopy: 0.20,
+  compass: 0.22,
+  watchtower: 0.22,
+  'pocket-indivisible': 0.24,
+  'pocket-count': 0.25,
+  // Tier 2: Local structural / parity / domain skills
+  'forced-exit': 0.35,
+  'merge-conflict': 0.38,
+  'pocket-exit': 0.42,
+  'shape-bank-geom': 0.42,
+  'mingle-merge': 0.45,
+  'mismatch-count': 0.48,
+  'fence-comp': 0.48,
+  'fence-deadend': 0.48,
+  'bricky-size-sep': 0.55,
+  'loopy-parity': 0.55,
+  'bricky-loopy': 0.60,
+  'loopy-corner': 0.60,
+  'watchtower-local': 0.62,
+  'two-region-diagonal': 0.62,
+  'loopy-no-cross': 0.65,
+  'loopy-fence': 0.65,
+  'nonboxy-cavity': 0.70,
+  'difference-domain': 0.72,
+  // Tier 3: Global placement / reachability / ownership / lookahead skills
+  'shape-place': 0.85,
+  'reach-exact': 0.90,
+  'reach-bridge': 0.95,
+  'two-region-boundary': 1.05,
+  'compass-reach': 1.10,
+  'rose-bridge': 1.15,
+  'solitude-owner': 1.20,
+  'boxy-unique-owner': 1.20,
+  'area-budget': 1.25,
+  'rose-narrow-exit': 1.35,
+  lookahead: 1.50,
+  // Tiers 4-6: Hypothetical chains
+  bifurcation: 2.20,
+};
+
+function stepBaseWeight(tech: string, tier: number): number {
+  return tech === 'bifurcation' ? hypoSkillWeight(tier) : (SKILL_WEIGHT[tech] ?? tier * 0.25);
+}
+
+function staticDifficultyBase(engine: Engine): number {
+  const g = engine.grid;
+  const rk = new Set<string>();
+  for (const r of engine.rules) if (r.kind !== 'core') rk.add(r.kind);
+  let clueCells = 0;
+  for (const c of engine.puzzle.clues) {
+    if ('cell' in c) clueCells++;
+    else if (c.type === 'rose') clueCells += c.symbols.length;
+  }
+  const wallCount = engine.puzzle.walls?.length ?? 0;
+  const scale = Math.max(0, Math.sqrt(g.activeCount) - 3);
+  const logSize = Math.max(0, Math.log(Math.max(9, g.activeCount) / 9));
+  const ruleSpan = Math.max(0, rk.size - 1);
+  const sparsity = Math.max(0, 1 - (clueCells + 0.5 * wallCount) / Math.max(1, g.activeCount));
+  const relPenalty =
+    (rk.has('difference') ? 0.6 : 0) +
+    (rk.has('compass') ? 0.5 : 0) +
+    (rk.has('inequality') ? 0.35 : 0) +
+    (rk.has('mismatch') ? 0.4 : 0) +
+    (rk.has('match') ? 0.3 : 0) +
+    (rk.has('sizeSeparation') || rk.has('mingle') ? 0.25 : 0) +
+    (rk.has('bricky') || rk.has('loopy') || rk.has('watchtower') ? 0.25 : 0) +
+    (rk.has('solitude') || rk.has('boxy') || rk.has('nonBoxy') ? 0.2 : 0) +
+    (rk.has('shapeBank') || rk.has('gemini') || rk.has('delta') ? 0.2 : 0);
+  return 0.48 * scale + 0.41 * logSize + 0.26 * ruleSpan + 0.20 * relPenalty + 0.36 * sparsity;
+}
 
 /**
  * Tier of a hypothetical from how many edges had to be settled inside it
@@ -87,7 +176,8 @@ export function solveLogically(puzzle: Puzzle | Engine, opts: LogicalOptions = {
   const maxScore = opts.maxStars !== undefined && opts.maxStars >= 1 && opts.maxStars < 7
     ? STAR_THRESHOLDS[opts.maxStars - 1]
     : Infinity;
-  const norm = Math.sqrt(Math.max(1, engine.grid.activeCount) / 36);
+  const baseScore = staticDifficultyBase(engine);
+  const denom = Math.max(0.75, Math.sqrt(Math.max(1, engine.grid.activeCount) / 36));
   const steps: Step[] = [];
   const result: LogicalResult = {
     solved: false,
@@ -102,21 +192,51 @@ export function solveLogically(puzzle: Puzzle | Engine, opts: LogicalOptions = {
     progress: 0,
   };
   let capIdx = 0;
-  let capMaxTier = 0;
+  let capMaxSkill = 0;
   let capDirect = 0;
-  let capHypo = 0;
-  const overStarCap = (extraTier = 0, extraHypo = 0): boolean => {
+  let capAdv = 0;
+  let capLookEdges = 0;
+  let capBifSum = 0;
+  let capBifCount = 0;
+  const overStarCap = (extraLookEdges = 0, extraHypoTier = 0): boolean => {
     if (maxScore === Infinity) return false;
     while (capIdx < steps.length) {
       const s = steps[capIdx++];
-      if (s.tier > capMaxTier) capMaxTier = s.tier;
-      const c = TIER_COST[s.tier] ?? 1;
-      if (s.techniques['bifurcation']) capHypo += c;
-      else capDirect += c;
+      for (const [tech, cnt] of Object.entries(s.techniques)) {
+        const bw = stepBaseWeight(tech, s.tier);
+        if (bw > capMaxSkill) capMaxSkill = bw;
+        const eff = bw * (1 + 0.25 * Math.log1p(Math.max(0, cnt - 1)));
+        if (tech === 'bifurcation') {
+          capBifCount++;
+          capBifSum += bw;
+        } else if (tech === 'lookahead') {
+          capLookEdges += cnt;
+        } else {
+          capDirect += eff;
+          if (bw >= 0.45) capAdv += eff;
+        }
+      }
     }
-    const maxTier = extraTier > capMaxTier ? extraTier : capMaxTier;
-    const hypo = capHypo + extraHypo;
-    return WEIGHT_TIER * maxTier + (WEIGHT_HYPO * hypo + WEIGHT_DIRECT * capDirect) / norm >= maxScore;
+    let maxSkill = capMaxSkill;
+    if (extraLookEdges > 0 && SKILL_WEIGHT.lookahead > maxSkill) maxSkill = SKILL_WEIGHT.lookahead;
+    let bifSum = capBifSum;
+    let bifCount = capBifCount;
+    if (extraHypoTier > 0) {
+      const hw = hypoSkillWeight(extraHypoTier);
+      if (hw > maxSkill) maxSkill = hw;
+      bifSum += hw;
+      bifCount++;
+    }
+    const lookEdges = capLookEdges + extraLookEdges;
+    const lb =
+      baseScore +
+      0.12 * maxSkill +
+      0.04 * (Math.log1p(capDirect) / denom) +
+      0.20 * (Math.log1p(capAdv) / denom) +
+      0.34 * (lookEdges > 0 ? Math.log1p(lookEdges) : 0) +
+      0.08 * (Math.log1p(bifSum) / denom) +
+      0.04 * Math.log1p(bifCount);
+    return Math.round(lb * 100) / 100 >= maxScore;
   };
   const finish = (state: State | null): LogicalResult => {
     for (const s of steps) {
@@ -169,7 +289,7 @@ export function solveLogically(puzzle: Puzzle | Engine, opts: LogicalOptions = {
         return finish(state);
       }
     }
-    if (allowLook && !overStarCap(3, 0)) {
+    if (allowLook && !overStarCap(0, 0)) {
       lookaheadRounds++;
       const looks = lookahead(engine, state, deadlineMs, knownSolution);
       if (looks.length) {
@@ -188,7 +308,7 @@ export function solveLogically(puzzle: Puzzle | Engine, opts: LogicalOptions = {
       }
     }
     if (!allowBif || result.bifurcations >= maxBif) return finish(state);
-    if (overStarCap(4, TIER_COST[4])) return finish(state);
+    if (overStarCap(0, 4)) return finish(state);
     if (deadlineMs !== undefined && Date.now() >= deadlineMs) return finish(state);
     // When solving inside the generator with a known solution, a tiny bounded DFS probe
     // catches 99%+ of non-unique removals in <0.5ms before exhaustive bifurcation runs.
@@ -220,18 +340,42 @@ export const TECHNIQUE_LABELS: Record<string, string> = {
   'marker-wall': '마커가 있는 자리는 경계선입니다',
   'same-symbol': '같은 기호끼리는 한 구역이 될 수 없습니다',
   'one-symbol': '구역마다 기호는 하나뿐이므로 두 기호 사이는 경계선입니다',
+  'pocket-indivisible': '주머니 넓이로는 두 구역 이상으로 나눌 수 없으므로 전체가 한 구역입니다',
+  'pocket-exit': '유일한 출구의 주머니 크기가 최소 넓이 이하이므로 내부는 한 구역으로 합쳐집니다',
   'pocket-count': '경계선을 그으면 잘리는 칸 수로는 구역을 채울 수 없습니다',
   'boxy-fill': '직사각형 구역이므로 모서리 안쪽 칸은 모두 같은 구역입니다',
+  'boxy-unique-owner': '이 칸을 덮을 수 있는 직사각형 주인이 하나뿐입니다',
   palisade: '울타리 기호가 이 변을 정합니다',
   compass: '나침반 기호가 이 변을 정합니다',
+  'compass-reach': '나침반 방향의 남은 칸 수를 채우려면 이 변을 지나야 합니다',
+  'fence-comp': '울타리 회전을 확인하면 이 변이 정해집니다',
+  'fence-deadend': '삼면 막힌 울타리는 좁은 막다른 길이라 서로 이어질 수 없습니다',
+  'shape-bank-geom': '도형 창고의 공통 크기·형태 제한에 따라 이 변이 경계선으로 정해집니다',
   'mismatch-count': '작은 모양이 모두 쓰였으므로 이 구역은 더 나눌 수 없습니다',
+  'mingle-merge': '같은 모양이 맞닿을 수 없으므로 두 구역을 합쳐야 합니다',
   bricky: '한 꼭짓점에 경계선 넷이 모일 수 없으니 남은 변은 이어집니다',
+  'bricky-size-sep': '벽돌 무늬와 차이화 규칙상 같은 넓이의 대각선 칸은 연결되어야 합니다',
+  'bricky-loopy': '두 가지 넓이만 가능해 삼거리 경계가 금지되어 남은 변이 정해집니다',
   loopy: '꼭짓점의 경계선 수는 짝수여야 하므로 남은 변이 정해집니다',
+  'loopy-parity': '고리 흑백 색칠 짝수에 따라 이 변이 정해집니다',
+  'loopy-corner': '오목 모서리 대각선 색 전달에 따라 이 변이 정해집니다',
+  'loopy-no-cross': '네 갈래 교차 금지 조건으로 대각선 색이 정해집니다',
+  'loopy-fence': '울타리 기호의 이웃 색 패턴에 따라 이 변이 정해집니다',
   watchtower: '감시탑이 보는 구역 수가 이 변을 정합니다',
+  'watchtower-local': '감시탑 주변 구역 분할을 따져 보면 이 변이 정해집니다',
+  'two-region-diagonal': '전체 두 구역에서 2×2 체크무늬 배치는 불가능합니다',
+  'two-region-boundary': '전체 두 구역에서 테두리는 구역별 한 구간씩만 닿을 수 있습니다',
+  'difference-domain': '차이 단서로 가능한 넓이 집합을 좁히면 이 변이 정해집니다',
+  'nonboxy-cavity': '직사각형이 될 수 없는 작은 틈이므로 경계선으로 막을 수 없습니다',
+  'rose-bridge': '이 변을 막으면 필요한 기호에 닿을 수 없으므로 이어집니다',
+  'rose-narrow-exit': '좁은 출구마다 서로 다른 기호 구역이 빠져나가야 합니다',
+  'solitude-owner': '독거 칸이 도달할 수 있는 기호 주인이 하나뿐입니다',
+  'area-budget': '남은 총넓이가 딱 맞으므로 양립할 수 없는 구역 사이는 경계선입니다',
   'size-full': '이 구역은 이미 최대 넓이이므로 더 넓어질 수 없습니다',
   'merge-conflict': '양쪽을 합치면 규칙에 어긋나므로 경계선입니다',
   'forced-exit': '이 구역이 더 커질 수 있는 길이 이 한 곳뿐입니다',
   'reach-exact': '필요한 넓이를 채우려면 닿을 수 있는 칸을 전부 써야 합니다',
+  'reach-bridge': '이 변을 막으면 필요한 넓이만큼 도달할 수 없으므로 반드시 이어집니다',
   'shape-place': '허용된 형태를 놓아 보면 여기는 정해져 있습니다',
   lookahead: '반대로 놓으면 바로 규칙에 어긋납니다',
   bifurcation: '반대로 가정하면 모순이 납니다',
@@ -296,8 +440,11 @@ function lookahead(engine: Engine, state: State, deadlineMs?: number, knownSolut
   const hasGlobalShapeRule = rules.some((r) => r.kind === 'match' || r.kind === 'mismatch');
   const hasBoxy = rules.some((r) => r.kind === 'boxy');
   const watchtowerRule = rules.find((r) => r.kind === 'watchtower') as WatchtowerRule | undefined;
+  const hasRoseConflictRule = rules.some(
+    (r) => r.kind === 'compass' || r.kind === 'difference' || r.kind === 'inequality' || r.kind === 'boxy',
+  );
   const roseByIdx: ({ rule: RoseRule; deps: number[][] } | undefined)[] = new Array(rules.length);
-  if (!hasGlobalShapeRule) {
+  if (!hasGlobalShapeRule && !hasRoseConflictRule) {
     for (let i = 0; i < rules.length; i++) {
       const r = rules[i];
       if (r.kind === 'rose' || r.kind === 'solitude') {
@@ -366,8 +513,10 @@ function breaksAtOnce(
   for (let i = 0; i < rules.length; i++) {
     const r = rules[i];
     if (r === coreRule) {
-      // CoreRule.pockets() only checks `edge === WALL`; a JOIN never alters pockets or bridges.
-      if (v === JOIN) coreRule.skipPocketsOnce = true;
+      // CoreRule.pockets() only depends on WALL edges and component .lo bounds.
+      if (v === JOIN && ctx.coreDeps && state.compById[origIdA]!.lo === state.compById[origIdB]!.lo) {
+        coreRule.skipPocketsOnce = true;
+      }
       // BoxyRule.mergeConflict inspects WALL edges inside joint bounding boxes, so only
       // skip full CoreRule scan under Boxy on JOIN (WALL could affect an enclosing bbox).
       if (ctx.coreDeps && next.version === vAfterEdge && (!ctx.hasBoxy || v === JOIN)) {
@@ -593,42 +742,47 @@ function probeAltSolution(
 }
 
 /**
- * Difficulty heuristic. Solver time is *not* a good proxy for human
- * difficulty; the deduction sequence is. We weight the hardest technique
- * needed, hypotheticals, and the length of the chain, normalised by grid size.
+ * Skill-weighted difficulty score calibrated via 5-fold cross-validation across
+ * the 1,229 official puzzles using general deduction-skill complexity weights,
+ * logical trace depth, and general board/rule structure (normalized by board size).
  */
 export function difficultyScore(r: Pick<LogicalResult, 'steps' | 'maxTier' | 'solved'>, engine: Engine): number {
+  const denom = Math.max(0.75, Math.sqrt(Math.max(1, engine.grid.activeCount) / 36));
+  let maxSkill = 0;
   let direct = 0;
-  let hypo = 0;
+  let adv = 0;
+  let lookEdges = 0;
+  let bifSum = 0;
+  let bifCount = 0;
   for (const s of r.steps) {
-    const c = TIER_COST[s.tier] ?? 1;
-    if (s.techniques['bifurcation']) hypo += c;
-    else direct += c;
+    for (const [tech, cnt] of Object.entries(s.techniques)) {
+      const bw = stepBaseWeight(tech, s.tier);
+      if (bw > maxSkill) maxSkill = bw;
+      const eff = bw * (1 + 0.25 * Math.log1p(Math.max(0, cnt - 1)));
+      if (tech === 'bifurcation') {
+        bifCount++;
+        bifSum += bw;
+      } else if (tech === 'lookahead') {
+        lookEdges += cnt;
+      } else {
+        direct += eff;
+        if (bw >= 0.45) adv += eff;
+      }
+    }
   }
-  // normalise the amount of work by grid size so 5x5 and 8x8 are comparable
-  const norm = Math.sqrt(Math.max(1, engine.grid.activeCount) / 36);
-  let score = WEIGHT_TIER * r.maxTier + (WEIGHT_HYPO * hypo + WEIGHT_DIRECT * direct) / norm;
-  if (!r.solved) score += 8;
+  const score =
+    staticDifficultyBase(engine) +
+    0.12 * maxSkill +
+    0.04 * (Math.log1p(direct) / denom) +
+    0.20 * (Math.log1p(adv) / denom) +
+    0.34 * (lookEdges > 0 ? Math.log1p(lookEdges) : 0) +
+    0.08 * (Math.log1p(bifSum) / denom) +
+    0.04 * Math.log1p(bifCount) +
+    (r.solved ? 0 : 0.82);
   return Math.round(score * 100) / 100;
 }
 
-/**
- * The hardest technique and the hypotheticals carry the score; the length of
- * the routine chain only nudges it. (A long chain of easy steps is work, not
- * difficulty.)
- */
-const WEIGHT_TIER = 1.0;
-const WEIGHT_HYPO = 1.0;
-const WEIGHT_DIRECT = 0.2;
-
-// Star boundaries, read against the score's parts (max tier + hypotheticals
-// + a fifth of the routine chain):
-//   1★ only trivial/local steps       2★ placement, reach or one-look steps
-//   3★ a short what-if                 4★ several short what-ifs, or one chain
-//   5★ three chains, or one deep       6★ a deep what-if plus chains
-//   7★ two deep what-ifs and more
-// Minimal 6x6 puzzles land mostly at 2-5★, 8x8 at 4-7★.
-const STAR_THRESHOLDS = [3.5, 5.5, 8, 10.5, 14, 18];
+const STAR_THRESHOLDS = [2.22, 3.2, 4.93, 5.72, 6.46, 8.93];
 export function starsFor(score: number): number {
   let s = 1;
   for (const t of STAR_THRESHOLDS) if (score >= t) s++;
