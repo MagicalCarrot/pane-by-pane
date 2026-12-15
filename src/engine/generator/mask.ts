@@ -26,6 +26,51 @@ export interface MaskOptions {
   asymmetry?: number;
 }
 
+// Reusable BFS/DFS stamp buffer to avoid allocating Uint8Array(cells) on every isNice/isConnected check.
+let stampBuf = new Int32Array(0);
+let stampCur = 0;
+const dfsStack: number[] = [];
+
+function nextStamp(cells: number): number {
+  if (stampBuf.length < cells) {
+    stampBuf = new Int32Array(cells);
+    stampCur = 0;
+  }
+  if (stampCur >= 0x7fffffff) {
+    stampBuf.fill(0);
+    stampCur = 0;
+  }
+  return ++stampCur;
+}
+
+/** O(1) degree check for a single active cell. */
+function degreeAtLeast2(w: number, cells: number, active: Uint8Array, c: number): boolean {
+  const x = c % w;
+  let n = 0;
+  if (x > 0 && active[c - 1]) n++;
+  if (x < w - 1 && active[c + 1]) n++;
+  if (c >= w && active[c - w]) n++;
+  if (c + w < cells && active[c + w]) n++;
+  return n >= 2;
+}
+
+/**
+ * Fast incremental niceness check after removing `removedCells` from an already-nice `active` grid.
+ * Checks only affected neighbours' degrees in O(1) before running connectivity DFS.
+ */
+function isNiceAfterRemoval(w: number, h: number, active: Uint8Array, removedCells: readonly number[]): boolean {
+  const cells = w * h;
+  for (let i = 0; i < removedCells.length; i++) {
+    const c = removedCells[i];
+    const x = c % w;
+    if (x > 0 && active[c - 1] && !degreeAtLeast2(w, cells, active, c - 1)) return false;
+    if (x < w - 1 && active[c + 1] && !degreeAtLeast2(w, cells, active, c + 1)) return false;
+    if (c >= w && active[c - w] && !degreeAtLeast2(w, cells, active, c - w)) return false;
+    if (c + w < cells && active[c + w] && !degreeAtLeast2(w, cells, active, c + w)) return false;
+  }
+  return isConnected(w, h, active);
+}
+
 /** Returns the list of hole cells (indices `y*w+x`). */
 export function randomMask(w: number, h: number, rng: Rng, opt: MaskOptions = {}): number[] {
   const ratio = opt.ratio ?? 0.08 + rng.next() * 0.14;
@@ -45,24 +90,31 @@ export function randomMask(w: number, h: number, rng: Rng, opt: MaskOptions = {}
     if (symmetry === 'both') set.add(idx(w - 1 - x, h - 1 - y));
     return [...set];
   };
-  const neighbours = (c: number): number[] => {
+  const outsideSides = (c: number): number => {
     const x = c % w;
-    const y = (c - x) / w;
-    const out: number[] = [];
-    if (x > 0) out.push(c - 1);
-    if (x < w - 1) out.push(c + 1);
-    if (y > 0) out.push(c - w);
-    if (y < h - 1) out.push(c + w);
-    return out;
+    let n = 0;
+    if (x === 0 || !active[c - 1]) n++;
+    if (x === w - 1 || !active[c + 1]) n++;
+    if (c < w || !active[c - w]) n++;
+    if (c + w >= cells || !active[c + w]) n++;
+    return n;
   };
-  const outsideSides = (c: number): number => 4 - neighbours(c).filter((n) => active[n]).length;
+  const hasActiveNeighbour = (c: number): boolean => {
+    const x = c % w;
+    return (
+      (x > 0 && active[c - 1] === 1) ||
+      (x < w - 1 && active[c + 1] === 1) ||
+      (c >= w && active[c - w] === 1) ||
+      (c + w < cells && active[c + w] === 1)
+    );
+  };
 
   const tryRemove = (c: number): boolean => {
     const orb = orbit(c);
     if (orb.some((o) => !active[o])) return false;
     if (removed + orb.length > target + 1) return false;
     for (const o of orb) active[o] = 0;
-    if (isNice(w, h, active)) {
+    if (isNiceAfterRemoval(w, h, active, orb)) {
       removed += orb.length;
       return true;
     }
@@ -82,8 +134,9 @@ export function randomMask(w: number, h: number, rng: Rng, opt: MaskOptions = {}
   }
 
   // Erode from the outside, preferring corner-like cells.
+  const candidates: number[] = [];
   for (let t = 0; t < 200 && removed < target; t++) {
-    const candidates: number[] = [];
+    candidates.length = 0;
     for (let c = 0; c < cells; c++) {
       if (!active[c]) continue;
       const sides = outsideSides(c);
@@ -99,20 +152,22 @@ export function randomMask(w: number, h: number, rng: Rng, opt: MaskOptions = {}
   // removed cell, keeping the board nice. Each tweak breaks the mirror symmetry
   // locally, which is what makes boards look designed rather than stamped.
   const tweaks = opt.asymmetry ?? rng.int(4);
+  const single = [0];
   for (let t = 0, done = 0; t < 40 && done < tweaks; t++) {
     if (rng.chance(0.5)) {
       const c = rng.int(cells);
       if (!active[c] || removed >= cells * 0.35) continue;
       active[c] = 0;
-      if (isNice(w, h, active)) {
+      single[0] = c;
+      if (isNiceAfterRemoval(w, h, active, single)) {
         removed++;
         done++;
       } else active[c] = 1;
     } else {
       const c = rng.int(cells);
-      if (active[c] || !neighbours(c).some((n) => active[n])) continue;
+      if (active[c] || !hasActiveNeighbour(c)) continue;
       active[c] = 1;
-      if (isNice(w, h, active)) {
+      if (degreeAtLeast2(w, cells, active, c)) {
         removed--;
         done++;
       } else active[c] = 0;
@@ -133,28 +188,34 @@ export function isNice(w: number, h: number, active: Uint8Array): boolean {
     if (!active[c]) continue;
     count++;
     if (start < 0) start = c;
-    const x = c % w;
-    let n = 0;
-    if (x > 0 && active[c - 1]) n++;
-    if (x < w - 1 && active[c + 1]) n++;
-    if (c >= w && active[c - w]) n++;
-    if (c + w < cells && active[c + w]) n++;
-    if (n < 2) return false;
+    if (!degreeAtLeast2(w, cells, active, c)) return false;
   }
   if (count === 0) return false;
-  const seen = new Uint8Array(cells);
-  const stack = [start];
-  seen[start] = 1;
+  const st = nextStamp(cells);
+  const seen = stampBuf;
+  dfsStack.length = 0;
+  dfsStack.push(start);
+  seen[start] = st;
   let reached = 0;
-  while (stack.length) {
-    const c = stack.pop()!;
+  while (dfsStack.length) {
+    const c = dfsStack.pop()!;
     reached++;
     const x = c % w;
-    const nb = [x > 0 ? c - 1 : -1, x < w - 1 ? c + 1 : -1, c - w, c + w];
-    for (const n of nb) {
-      if (n < 0 || n >= cells || !active[n] || seen[n]) continue;
-      seen[n] = 1;
-      stack.push(n);
+    if (x > 0) {
+      const n = c - 1;
+      if (active[n] && seen[n] !== st) { seen[n] = st; dfsStack.push(n); }
+    }
+    if (x < w - 1) {
+      const n = c + 1;
+      if (active[n] && seen[n] !== st) { seen[n] = st; dfsStack.push(n); }
+    }
+    if (c >= w) {
+      const n = c - w;
+      if (active[n] && seen[n] !== st) { seen[n] = st; dfsStack.push(n); }
+    }
+    if (c + w < cells) {
+      const n = c + w;
+      if (active[n] && seen[n] !== st) { seen[n] = st; dfsStack.push(n); }
     }
   }
   return reached === count;
@@ -185,8 +246,10 @@ export function punchToMultiple(w: number, h: number, holes: readonly number[], 
     if (c + w >= cells || !active[c + w]) n++;
     return n;
   };
+  const candidates: number[] = [];
+  const single = [0];
   for (let t = 0; t < 400 && count % unit !== 0; t++) {
-    const candidates: number[] = [];
+    candidates.length = 0;
     for (let c = 0; c < cells; c++) {
       if (!active[c]) continue;
       const s = sides(c);
@@ -197,7 +260,8 @@ export function punchToMultiple(w: number, h: number, holes: readonly number[], 
     if (!candidates.length) break;
     const c = rng.pick(candidates);
     active[c] = 0;
-    if (isNice(w, h, active)) count--;
+    single[0] = c;
+    if (isNiceAfterRemoval(w, h, active, single)) count--;
     else active[c] = 1;
   }
   if (count % unit !== 0) return null;
@@ -213,18 +277,31 @@ export function isConnected(w: number, h: number, active: Uint8Array): boolean {
   let count = 0;
   for (let c = 0; c < cells; c++) if (active[c]) { count++; if (start < 0) start = c; }
   if (count === 0) return false;
-  const seen = new Uint8Array(cells);
-  const stack = [start];
-  seen[start] = 1;
+  const st = nextStamp(cells);
+  const seen = stampBuf;
+  dfsStack.length = 0;
+  dfsStack.push(start);
+  seen[start] = st;
   let reached = 0;
-  while (stack.length) {
-    const c = stack.pop()!;
+  while (dfsStack.length) {
+    const c = dfsStack.pop()!;
     reached++;
     const x = c % w;
-    for (const n of [x > 0 ? c - 1 : -1, x < w - 1 ? c + 1 : -1, c - w, c + w]) {
-      if (n < 0 || n >= cells || !active[n] || seen[n]) continue;
-      seen[n] = 1;
-      stack.push(n);
+    if (x > 0) {
+      const n = c - 1;
+      if (active[n] && seen[n] !== st) { seen[n] = st; dfsStack.push(n); }
+    }
+    if (x < w - 1) {
+      const n = c + 1;
+      if (active[n] && seen[n] !== st) { seen[n] = st; dfsStack.push(n); }
+    }
+    if (c >= w) {
+      const n = c - w;
+      if (active[n] && seen[n] !== st) { seen[n] = st; dfsStack.push(n); }
+    }
+    if (c + w < cells) {
+      const n = c + w;
+      if (active[n] && seen[n] !== st) { seen[n] = st; dfsStack.push(n); }
     }
   }
   return reached === count;
@@ -253,8 +330,10 @@ export function punchToAtMost(w: number, h: number, holes: readonly number[], ma
     if (c + w >= cells || !active[c + w]) n++;
     return n;
   };
+  const candidates: number[] = [];
+  const single = [0];
   for (let t = 0; t < 2000 && count > target; t++) {
-    const candidates: number[] = [];
+    candidates.length = 0;
     for (let c = 0; c < cells; c++) {
       if (!active[c]) continue;
       const s = sides(c);
@@ -265,7 +344,8 @@ export function punchToAtMost(w: number, h: number, holes: readonly number[], ma
     if (!candidates.length) break;
     const c = rng.pick(candidates);
     active[c] = 0;
-    if (isNice(w, h, active)) count--;
+    single[0] = c;
+    if (isNiceAfterRemoval(w, h, active, single)) count--;
     else active[c] = 1;
   }
   if (count !== target) return null;

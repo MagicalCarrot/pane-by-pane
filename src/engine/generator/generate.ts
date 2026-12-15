@@ -265,7 +265,8 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
   // every time, but they are a visible trait, so the generator only switches
   // to them after the free partitions have failed twice in a row.
   const numbersOutline = opt.rules.includes('areaNumber') && !useBank && !opt.rules.includes('polyomino') && !solitude;
-  let distinctSizes = false;
+  let distinctSizes = largeBoard && numbersOutline && !boxy && !opt.rules.includes('gemini');
+  let distinctShapesAdj = false;
   // Non-Boxy with only the walls to pin the regions: a non-rectangle of at
   // most five cells cannot be cut into two pieces of three or more, so small
   // regions are pinned by construction; larger ones give more difficult
@@ -319,7 +320,7 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
   let walls: EdgeRef[] = [];
   let currentSolution: Labels | undefined;
   let witnessStore: WitnessStore | null = null;
-  const maxClues = () => opt.maxClues ?? Math.ceil(g.activeCount / 2);
+  const maxClues = () => opt.maxClues ?? Math.ceil(g.activeCount * (largeBoard && opt.rules.includes('fenceShape') ? 0.62 : 0.5));
   const mkPuzzle = (clues: Clue[]): Puzzle => {
     const p: Puzzle = { width: g.w, height: g.h, clues };
     if (g.holes.length) p.holes = g.holes.slice();
@@ -415,6 +416,7 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
       wallsKept.length >= 16 &&
       !start.techniques['lookahead'] &&
       !start.techniques['bifurcation'];
+    let ranSingleFastWalls = false;
     if (canFastWalls) {
       const fastChunks = wallsKept.length >= 120 ? [32, 16, 8, 4] : wallsKept.length >= 48 ? [16, 8, 4] : [8, 4];
       for (const chunkSize of fastChunks) {
@@ -426,14 +428,18 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
           if (withoutWith(chunk, acceptFast)) for (const w of chunk) settled.add(w);
         }
       }
-      if (wallsKept.length >= 32) {
+      if (wallsKept.length >= 32 || (largeBoard && prefer === 'hard')) {
+        ranSingleFastWalls = true;
         for (const w of wallsKept.slice()) {
           if (deadlineMs !== undefined && Date.now() >= deadlineMs) break;
           if (!settled.has(w) && withoutWith([w], acceptFast)) settled.add(w);
         }
       }
     }
-    const chunkSizes = wallsKept.length >= 160 ? [32, 16, 8, 4] : wallsKept.length >= 64 ? [16, 8, 4] : wallsKept.length >= 24 ? [8, 4] : [4];
+    const skipWallChunks = ranSingleFastWalls && largeBoard && prefer === 'hard';
+    const chunkSizes = skipWallChunks
+      ? []
+      : wallsKept.length >= 160 ? [32, 16, 8, 4] : wallsKept.length >= 64 ? [16, 8, 4] : wallsKept.length >= 24 ? [8, 4] : [4];
     for (const chunkSize of chunkSizes) {
       if (deadlineMs !== undefined && Date.now() >= deadlineMs) break;
       const remaining = wallsKept.filter((w) => !settled.has(w));
@@ -536,6 +542,16 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
           }
           g = makeGrid(g.w, g.h, holes);
         }
+      } else if (useBank && mismatch && !loopy && bank.length && !wallMode) {
+        const maxCells = bank.reduce((sum, k) => sum + shapeSize(k), 0);
+        if (g.activeCount > maxCells) {
+          const holes = punchToAtMost(g.w, g.h, g.holes, maxCells, Math.max(1, unit), rng);
+          if (!holes) {
+            report('no-partition');
+            continue;
+          }
+          g = makeGrid(g.w, g.h, holes);
+        }
       }
       if (unit > 1 && g.activeCount % unit !== 0) {
         const holes = punchToMultiple(g.w, g.h, g.holes, unit, rng);
@@ -558,7 +574,7 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
       else if (match && !useBank) {
         solution = tilePartition(g, bank, rng, { noCross: bricky });
         if (!solution && opt.mask === 'symmetric') {
-          const t = tileWithHoles(g, bank, rng, Math.ceil(g.activeCount * 0.2));
+          const t = tileWithHoles(g, bank, rng, Math.ceil(g.activeCount * 0.2), 40000, { noCross: bricky });
           if (t) {
             g = makeGrid(g.w, g.h, [...g.holes, ...t.holes]);
             solution = t.labels;
@@ -566,7 +582,15 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
         }
       } else if (loopy) {
         const [sizeLo, sizeHi] = sizeBand();
-        solution = loopyPartition(g, rng, { minSize: sizeLo, maxSize: sizeHi });
+        solution = loopyPartition(g, rng, {
+          minSize: sizeLo,
+          maxSize: sizeHi,
+          noCross: bricky,
+          noRectangles: nonBoxy,
+          sizeSeparation: sizeSep || distinctSizes,
+          distinctNeighbours: mingle,
+          distinctShapes: mismatch,
+        });
       } else if (mismatch && wallMode && !explicitSize && !boxy && roseK === 0) {
         // Mismatch with only the walls to pin it: use up every small shape so no region can be cut
         solution = mismatchPartition(g, rng);
@@ -582,11 +606,11 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
         // same-shape neighbours, so this rarely succeeds beyond 6x6.
         solution = growPartition(g, rng, { minSize: 1, maxSize: 3 + rng.int(2), distinctNeighbours: true }, 600);
       } else if (useBank) {
-        solution = tilePartition(g, bank, rng, { sizeSeparation: sizeSep, distinctNeighbours: mingle, distinctShapes: mismatch, noCross: bricky });
+        solution = tilePartition(g, bank, rng, { sizeSeparation: sizeSep, distinctNeighbours: mingle || distinctShapesAdj, distinctShapes: mismatch, noCross: bricky });
         // The bank does not tile this outline: tile the board and leave the
         // uncovered cells out, as the original's big bank boards do.
         if (!solution && opt.mask === 'symmetric' && !sizeSep && !mismatch) {
-          const t = tileWithHoles(g, bank, rng, Math.ceil(g.activeCount * 0.2), 40000, { distinctNeighbours: mingle });
+          const t = tileWithHoles(g, bank, rng, Math.ceil(g.activeCount * 0.2), 40000, { distinctNeighbours: mingle, noCross: bricky });
           if (t) {
             g = makeGrid(g.w, g.h, [...g.holes, ...t.holes]);
             solution = t.labels;
@@ -598,7 +622,7 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
         const rects = rectangleBank(mismatch ? 1 : sizeLo, mismatch ? Math.max(sizeHi, 12) : sizeHi);
         solution = tilePartition(g, rects, rng, { sizeSeparation: sizeSep || distinctSizes, distinctShapes: mismatch, noCross: bricky });
         if (!solution && opt.mask === 'symmetric' && !mismatch && !sizeSep) {
-          const t = tileWithHoles(g, rects, rng, Math.ceil(g.activeCount * 0.2));
+          const t = tileWithHoles(g, rects, rng, Math.ceil(g.activeCount * 0.2), 40000, { noCross: bricky });
           if (t) {
             g = makeGrid(g.w, g.h, [...g.holes, ...t.holes]);
             solution = t.labels;
@@ -606,7 +630,7 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
         }
       } else {
         const [sizeLo, sizeHi] = sizeBand();
-        const growOpts = { sizeSeparation: sizeSep || distinctSizes, distinctNeighbours: mingle, distinctShapes: mismatch, noCross: bricky, maxTips: roseOnly && !bigRose && !mismatch ? roseK : undefined, noRectangles: nonBoxy };
+        const growOpts = { sizeSeparation: sizeSep || distinctSizes, distinctNeighbours: mingle || distinctShapesAdj, distinctShapes: mismatch, noCross: bricky, maxTips: roseOnly && !bigRose && !mismatch ? roseK : undefined, noRectangles: nonBoxy };
         const grow = (lo: number, hi: number) => growPartition(g, rng, { ...growOpts, minSize: lo, maxSize: hi });
         // Twin markers were asked for: a random partition of larger regions
         // rarely repeats a shape next to itself, so seed a few bordering pairs
@@ -670,6 +694,18 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
             return { unique: true, analysis: fast };
           }
         }
+        // On large boards, run a bounded solution-guided logical check before falling back
+        // to unguided backtracking: catches non-unique partitions in ~5ms (via probeAltSolution)
+        // and proves lookahead-solvable boards (e.g. compass/polyomino) in ~30-100ms instead
+        // of burning 2500ms in checkUniqueWith.
+        if (largeBoard && requireLogical) {
+          const mid = solveLogically(eng, { maxBifurcations: 2, deadlineMs: callDeadline(400), knownSolution: solution! });
+          if (mid.altSolution) return { unique: false, other: mid.altSolution };
+          if (mid.solved && mid.labels && sameLabels(mid.labels, solution!)) {
+            return { unique: true, analysis: mid };
+          }
+          return checkUniqueWith(eng, solution!, callDeadline(1500));
+        }
         return checkUniqueWith(eng, solution!, stepMs);
       };
       let pinRes = checkPinned(full);
@@ -704,7 +740,8 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
       if (!pinRes.unique) {
         report('not-unique');
         notUniqueRun++;
-        if (numbersOutline && notUniqueRun >= (largeBoard ? 1 : 2)) distinctSizes = true;
+        if (numbersOutline && !opt.rules.includes('gemini') && notUniqueRun >= (largeBoard ? 1 : 2)) distinctSizes = true;
+        if (largeBoard && !opt.rules.includes('gemini') && (useBank || opt.rules.includes('compass')) && notUniqueRun >= 1) distinctShapesAdj = true;
         // (an unpinned partition costs almost nothing here, so larger regions get a fair run first)
         if (nonBoxyOnly && notUniqueRun >= 16) smallNonBoxy = true;
         continue;
@@ -742,7 +779,12 @@ export function generate(opt: GenerateOptions): GeneratedPuzzle | null {
 
     // ④–⑥ minimise against the oracle (walls last unless they went first at preparation)
     const fastFull = !prepared.fullAnalysis.techniques['lookahead'] && !prepared.fullAnalysis.techniques['bifurcation'];
-    const minDeadline = largeBoard ? callDeadline(fastFull ? 6000 : 3500) : deadlineMs;
+    const areaScale = Math.max(1, g.activeCount / 144);
+    const baseSlice = Math.round((fastFull ? 6000 : 3500) * areaScale);
+    const minSlice = opt.maxMs !== undefined
+      ? Math.min(opt.maxMs, Math.max(baseSlice, Math.round(opt.maxMs * (prefer === 'hard' ? (fastFull ? 0.8 : 0.6) : 0.5))))
+      : baseSlice;
+    const minDeadline = largeBoard ? callDeadline(minSlice) : deadlineMs;
     const minimised = minimise(
       units, prepared.fullAnalysis, accept, rng, opt.keepRedundant ?? 0, opt.rules, prefer,
       minDeadline, solution, maxClues(), largeBoard ? starLo : undefined,
@@ -996,10 +1038,12 @@ class WitnessStore {
   private readonly walls: EdgeRef[];
   private readonly unitIdx = new Map<ClueUnit, number>();
   private readonly wallIdx = new Map<EdgeRef, number>();
+  private unitCheckers: ((norm: Int32Array, regions: number[][]) => boolean)[] | null = null;
+  private readonly extraCheckers = new WeakMap<ClueUnit, (norm: Int32Array, regions: number[][]) => boolean>();
   private readonly unitActive: Uint8Array;
   private readonly wallActive: Uint8Array;
   private readonly seenSigs = new Set<string>();
-  private readonly witnesses: { unitKillers: number[]; wallKillers: number[] }[] = [];
+  private readonly witnesses: { norm: Int32Array; regions: number[][]; unitKillers: number[]; wallKillers: number[] }[] = [];
 
   constructor(g: Grid, units: ClueUnit[], walls: EdgeRef[]) {
     this.g = g;
@@ -1011,11 +1055,93 @@ class WitnessStore {
     this.wallActive = new Uint8Array(walls.length);
   }
 
+  private ensureCheckers(): ((norm: Int32Array, regions: number[][]) => boolean)[] {
+    if (!this.unitCheckers) {
+      this.unitCheckers = this.units.map((u) => this.compileChecker(u));
+    }
+    return this.unitCheckers;
+  }
+
+  private compileChecker(u: ClueUnit): (norm: Int32Array, regions: number[][]) => boolean {
+    const g = this.g;
+    if (u.clues.length === 1) {
+      const c0 = u.clues[0];
+      if (c0.type === 'areaNumber') {
+        const cell = c0.cell;
+        const val = c0.value;
+        return (norm, regions) => regions[norm[cell]].length === val;
+      }
+      if (c0.type === 'compass') {
+        const cell = c0.cell;
+        const w = g.w;
+        const cx = cell % w;
+        const cy = (cell - cx) / w;
+        const { up, down, left, right } = c0;
+        return (norm, regions) => {
+          const r = regions[norm[cell]];
+          let uCnt = 0, dCnt = 0, lCnt = 0, rCnt = 0;
+          for (let i = 0; i < r.length; i++) {
+            const c = r[i];
+            if (c === cell) continue;
+            const px = c % w;
+            const py = (c - px) / w;
+            if (py < cy) uCnt++;
+            else if (py > cy) dCnt++;
+            if (px < cx) lCnt++;
+            else if (px > cx) rCnt++;
+          }
+          if (up >= 0 && uCnt !== up) return false;
+          if (down >= 0 && dCnt !== down) return false;
+          if (left >= 0 && lCnt !== left) return false;
+          if (right >= 0 && rCnt !== right) return false;
+          return true;
+        };
+      }
+      if (c0.type === 'inequality') {
+        const big = c0.larger === 'a' ? c0.edge.a : c0.edge.b;
+        const small = c0.larger === 'a' ? c0.edge.b : c0.edge.a;
+        return (norm, regions) => {
+          const a = norm[big];
+          const b = norm[small];
+          return a !== b && regions[a].length > regions[b].length;
+        };
+      }
+      if (c0.type === 'difference') {
+        const ca = c0.edge.a;
+        const cb = c0.edge.b;
+        const val = c0.value;
+        return (norm, regions) => {
+          const a = norm[ca];
+          const b = norm[cb];
+          return a !== b && Math.abs(regions[a].length - regions[b].length) === val;
+        };
+      }
+    }
+    const puz: Puzzle = g.holes.length
+      ? { width: g.w, height: g.h, holes: g.holes.slice(), clues: u.clues }
+      : { width: g.w, height: g.h, clues: u.clues };
+    const rules = buildRules(puz, g).filter((r) => r.kind !== 'core');
+    return (norm, regions) => {
+      for (let ri = 0; ri < rules.length; ri++) {
+        if (!rules[ri].check(g, norm, regions)) return false;
+      }
+      return true;
+    };
+  }
+
+  private getExtraChecker(u: ClueUnit): (norm: Int32Array, regions: number[][]) => boolean {
+    let fn = this.extraCheckers.get(u);
+    if (!fn) {
+      fn = this.compileChecker(u);
+      this.extraCheckers.set(u, fn);
+    }
+    return fn;
+  }
+
   add(alt: Labels): void {
     if (this.witnesses.length >= MAX_WITNESSES) return;
     const g = this.g;
     if (alt.length !== g.cells) return;
-    // Normalize labels to dense 0..k-1 in scan order (matching verify()).
     const norm = new Int32Array(g.cells);
     const map = new Map<number, number>();
     const regions: number[][] = [];
@@ -1043,25 +1169,12 @@ class WitnessStore {
       if (norm[w.a] === norm[w.b]) wallKillers.push(wi);
     }
     const unitKillers: number[] = [];
-    for (let ui = 0; ui < this.units.length; ui++) {
-      const u = this.units[ui];
-      if (u.clues.length === 1 && u.clues[0].type === 'areaNumber') {
-        if (regions[norm[u.clues[0].cell]].length !== u.clues[0].value) unitKillers.push(ui);
-        continue;
-      }
-      const puz: Puzzle = g.holes.length
-        ? { width: g.w, height: g.h, holes: g.holes.slice(), clues: u.clues }
-        : { width: g.w, height: g.h, clues: u.clues };
-      const rules = buildRules(puz, g);
-      for (let ri = 0; ri < rules.length; ri++) {
-        if (rules[ri].kind !== 'core' && !rules[ri].check(g, norm, regions)) {
-          unitKillers.push(ui);
-          break;
-        }
-      }
+    const checkers = this.ensureCheckers();
+    for (let ui = 0; ui < checkers.length; ui++) {
+      if (!checkers[ui](norm, regions)) unitKillers.push(ui);
     }
     if (unitKillers.length > 0 || wallKillers.length > 0) {
-      this.witnesses.push({ unitKillers, wallKillers });
+      this.witnesses.push({ norm, regions, unitKillers, wallKillers });
     }
   }
 
@@ -1072,11 +1185,11 @@ class WitnessStore {
     const uAct = this.unitActive;
     const wAct = this.wallActive;
     uAct.fill(0);
+    let extra: ClueUnit[] | null = null;
     for (const u of activeUnits) {
       const idx = this.unitIdx.get(u);
-      // Conservatively allow oracle when a weakened replacement unit not in the initial set is present.
-      if (idx === undefined) return false;
-      uAct[idx] = 1;
+      if (idx !== undefined) uAct[idx] = 1;
+      else (extra ??= []).push(u);
     }
     wAct.fill(0);
     for (let i = 0; i < activeWalls.length; i++) {
@@ -1094,6 +1207,12 @@ class WitnessStore {
       const wk = w.wallKillers;
       for (let j = 0; j < wk.length; j++) {
         if (wAct[wk[j]]) { killed = true; break; }
+      }
+      if (killed) continue;
+      if (extra) {
+        for (let j = 0; j < extra.length; j++) {
+          if (!this.getExtraChecker(extra[j])(w.norm, w.regions)) { killed = true; break; }
+        }
       }
       if (!killed) return true;
     }
@@ -1262,10 +1381,17 @@ function minimise(
 
   // Stage 2: full logical pruning (chunk passes + single clues) to reach minimal
   // clue count and requested star difficulty.
+  // When Stage 1 (`canFastPrune`) already ran a single-clue direct pass on a large hard
+  // board, every remaining clue is needed for direct propagation; multi-clue chunks almost
+  // never succeed and burn seconds on doomed lookahead/bifurcation calls, so go straight
+  // to single-clue removal.
   const activeLocals = locals.filter((u) => !settled.has(u));
-  const chunkSizes = prefer === 'hard'
-    ? (activeLocals.length >= 160 ? [16, 8, 4] : activeLocals.length >= 64 ? [8, 4] : activeLocals.length >= 32 ? [4] : [])
-    : (activeLocals.length >= 160 ? [32, 16, 8, 4] : activeLocals.length >= 64 ? [16, 8, 4] : activeLocals.length >= 24 ? [8, 4] : [4]);
+  const skipHardChunks = canFastPrune && largeBoard && prefer === 'hard';
+  const chunkSizes = skipHardChunks
+    ? []
+    : prefer === 'hard'
+      ? (activeLocals.length >= 160 ? [16, 8, 4] : activeLocals.length >= 64 ? [8, 4] : activeLocals.length >= 32 ? [4] : [])
+      : (activeLocals.length >= 160 ? [32, 16, 8, 4] : activeLocals.length >= 64 ? [16, 8, 4] : activeLocals.length >= 24 ? [8, 4] : [4]);
   for (const chunkSize of chunkSizes) {
     if (deadlineMs !== undefined && Date.now() >= deadlineMs) break;
     const remaining = locals.filter((u) => !settled.has(u));
@@ -1277,7 +1403,31 @@ function minimise(
     }
   }
   const polishStart = Date.now();
-  const singleOrder = [...locals, ...globals];
+  let orderedLocals = locals;
+  if (largeBoard && prefer === 'hard' && solution) {
+    // Try clues in regions that still hold 2+ active clues first: they are far more
+    // likely to drop cleanly and cross the direct->lookahead difficulty cliff sooner.
+    const regionCounts = new Map<number, number>();
+    for (let i = 0; i < locals.length; i++) {
+      const u = locals[i];
+      if (settled.has(u) || u.required || u.clues.length !== 1) continue;
+      const c0 = u.clues[0];
+      if (!('cell' in c0)) continue;
+      const r = solution[c0.cell];
+      if (r >= 0) regionCounts.set(r, (regionCounts.get(r) ?? 0) + 1);
+    }
+    const multi: ClueUnit[] = [];
+    const rest: ClueUnit[] = [];
+    for (let i = 0; i < locals.length; i++) {
+      const u = locals[i];
+      const c0 = u.clues.length === 1 ? u.clues[0] : null;
+      const r = c0 && 'cell' in c0 ? solution[c0.cell] : -1;
+      if (!settled.has(u) && !u.required && r >= 0 && (regionCounts.get(r) ?? 0) >= 2) multi.push(u);
+      else rest.push(u);
+    }
+    if (multi.length) orderedLocals = [...multi, ...rest];
+  }
+  const singleOrder = [...orderedLocals, ...globals];
   let remainingRemovable = 0;
   for (let i = 0; i < singleOrder.length; i++) {
     const u = singleOrder[i];
@@ -1311,6 +1461,11 @@ function minimise(
       const altUnit: ClueUnit = { kind: u.kind, clues: alt };
       current.delete(u);
       current.add(altUnit);
+      if (witnessStore && getWalls && witnessStore.allows(current, getWalls())) {
+        current.delete(altUnit);
+        current.add(u);
+        continue;
+      }
       const a = accept(clues());
       if (a) {
         analysis = a;

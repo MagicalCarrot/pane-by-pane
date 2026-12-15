@@ -137,6 +137,7 @@ export function solveLogically(puzzle: Puzzle | Engine, opts: LogicalOptions = {
     return finish(null);
   }
 
+  let lookaheadRounds = 0;
   for (;;) {
     if (deadlineMs !== undefined && Date.now() >= deadlineMs) return finish(state);
     if (!propagate(engine, state, { stepwise: true, steps })) {
@@ -158,7 +159,18 @@ export function solveLogically(puzzle: Puzzle | Engine, opts: LogicalOptions = {
     // One look ahead: every edge whose other value breaks a rule at once.
     // Each is sound on its own, and adding facts only makes the others more
     // certain, so they are applied together as one round.
+    // On large boards with a known solution, run a tiny bounded DFS probe before the
+    // first full lookahead sweep so non-unique clue drops abort in ~1-3ms instead of
+    // paying for hundreds of edge clones across multiple lookahead rounds.
+    if (knownSolution && lookaheadRounds === 0 && engine.grid.edges > 220) {
+      const alt = probeAltSolution(engine, state, knownSolution, 24, deadlineMs);
+      if (alt) {
+        result.altSolution = alt;
+        return finish(state);
+      }
+    }
     if (allowLook && !overStarCap(3, 0)) {
+      lookaheadRounds++;
       const looks = lookahead(engine, state, deadlineMs, knownSolution);
       if (looks.length) {
         let n = 0;

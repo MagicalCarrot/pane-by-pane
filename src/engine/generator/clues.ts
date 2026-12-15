@@ -4,7 +4,7 @@ import { isRectangleKey, regionKey, type ShapeKey } from '../shape.ts';
 import type { Clue, Labels, RuleKind } from '../types.ts';
 import { neighbourInDirection, vertexCells } from '../grid.ts';
 import { canonicalFenceSides } from '../rules/foreign.ts';
-import { adjacentRegions, hasCross, regionsOf } from './partition.ts';
+import { adjacentRegions, findTips, hasCross, regionsOf } from './partition.ts';
 
 /**
  * Step ②: from a solution, derive every clue that would be *true* for it.
@@ -153,9 +153,18 @@ export function deriveClueUnits(g: Grid, labels: Labels, rng: Rng, opt: ClueOpti
     if (has('fenceShape')) kinds.push('fenceShape');
     if (has('compass')) kinds.push('compass');
     if (kinds.length && !has('rose')) {
-      for (const r of regions.keys()) {
+      // Guarantee every requested cell-clue kind appears at least once when regions.length >= kinds.length.
+      const assignedKinds: RuleKind[] = [];
+      if (regions.length >= kinds.length) {
+        assignedKinds.push(...kinds);
+        while (assignedKinds.length < regions.length) assignedKinds.push(rng.pick(kinds));
+        rng.shuffle(assignedKinds);
+      } else {
+        for (let i = 0; i < regions.length; i++) assignedKinds.push(rng.pick(kinds));
+      }
+      for (let r = 0; r < regions.length; r++) {
         const [cell] = someCells(r, 1);
-        const kind = rng.pick(kinds);
+        const kind = assignedKinds[r];
         if (kind === 'compass') {
           const clue = compassClueFor(g, regions[r], cell);
           units.push({ kind, clues: [clue], weaker: weakerCompasses(clue, rng, true), required: true });
@@ -244,28 +253,58 @@ export function deriveClueUnits(g: Grid, labels: Labels, rng: Rng, opt: ClueOpti
       }
     }
 
-    if (has('gemini') || has('delta')) {
+    // Track edges that already carry a border marker so two markers never stack on the same edge.
+    const usedEdges = new Set<number>();
+    const hasShapeMarker = has('gemini') || has('delta');
+    const hasAreaMarker = has('inequality') || has('difference');
+    if (hasShapeMarker || hasAreaMarker) {
+      const perPair = opt.markersPerPair ?? 2;
       for (const [key, edges] of pairs) {
         const [a, b] = key.split('-').map(Number);
-        const same = keys[a] === keys[b];
-        const kind: RuleKind = same ? 'gemini' : 'delta';
-        if (!has(kind)) continue;
-        for (const e of rng.shuffle(edges.slice()).slice(0, opt.markersPerPair ?? 2)) {
-          units.push({ kind, clues: [{ type: kind, edge: { a: g.edgeA[e], b: g.edgeB[e] } }] });
-        }
-      }
-    }
+        const shuffledEdges = rng.shuffle(edges.slice());
+        let cursor = 0;
 
-    // Area markers on borders: which side is larger, or by how much the areas differ.
-    if (has('inequality') || has('difference')) {
-      for (const [key, edges] of pairs) {
-        const [a, b] = key.split('-').map(Number);
-        for (const e of rng.shuffle(edges.slice()).slice(0, opt.markersPerPair ?? 2)) {
-          const edge = { a: g.edgeA[e], b: g.edgeB[e] };
-          const sa = sizes[labels[edge.a]];
-          const sb = sizes[labels[edge.b]];
-          if (has('inequality') && sa !== sb) units.push({ kind: 'inequality', clues: [{ type: 'inequality', edge, larger: sa > sb ? 'a' : 'b' }] });
-          if (has('difference')) units.push({ kind: 'difference', clues: [{ type: 'difference', edge, value: Math.abs(sa - sb) }] });
+        if (hasShapeMarker) {
+          const same = keys[a] === keys[b];
+          const kind: RuleKind = same ? 'gemini' : 'delta';
+          if (has(kind)) {
+            let placed = 0;
+            // When area markers are also active on this pair and there are >= 2 edges, leave room for them.
+            const maxForShape = hasAreaMarker && shuffledEdges.length >= 2 ? Math.max(1, Math.min(perPair, shuffledEdges.length - 1)) : perPair;
+            while (cursor < shuffledEdges.length && placed < maxForShape) {
+              const e = shuffledEdges[cursor++];
+              if (usedEdges.has(e)) continue;
+              usedEdges.add(e);
+              units.push({ kind, clues: [{ type: kind, edge: { a: g.edgeA[e], b: g.edgeB[e] } }] });
+              placed++;
+            }
+          }
+        }
+
+        if (hasAreaMarker) {
+          const wantIneq = has('inequality') && sizes[a] !== sizes[b];
+          const wantDiff = has('difference');
+          if (wantIneq || wantDiff) {
+            let placed = 0;
+            // Alternate inequality and difference across distinct edges when both are enabled.
+            let nextIneq = rng.chance(0.5);
+            while (cursor < shuffledEdges.length && placed < perPair) {
+              const e = shuffledEdges[cursor++];
+              if (usedEdges.has(e)) continue;
+              usedEdges.add(e);
+              const edge = { a: g.edgeA[e], b: g.edgeB[e] };
+              const sa = sizes[labels[edge.a]];
+              const sb = sizes[labels[edge.b]];
+              const emitIneq = wantIneq && (!wantDiff || nextIneq);
+              if (emitIneq) {
+                units.push({ kind: 'inequality', clues: [{ type: 'inequality', edge, larger: sa > sb ? 'a' : 'b' }] });
+              } else {
+                units.push({ kind: 'difference', clues: [{ type: 'difference', edge, value: Math.abs(sa - sb) }] });
+              }
+              nextIneq = !nextIneq;
+              placed++;
+            }
+          }
         }
       }
     }
@@ -298,12 +337,15 @@ export function deriveClueUnits(g: Grid, labels: Labels, rng: Rng, opt: ClueOpti
       const perRegion = opt.towersPerRegion ?? 2;
       const used = new Set<string>();
       for (const r of regions.keys()) {
+        const localSeen = new Set<string>();
         const verts: [number, number, number][] = [];
         for (const c of regions[r]) {
           const cx = c % g.w;
           const cy = (c - cx) / g.w;
           for (const [vx, vy] of [[cx, cy], [cx + 1, cy], [cx, cy + 1], [cx + 1, cy + 1]]) {
-            if (used.has(`${vx},${vy}`)) continue;
+            const vk = `${vx},${vy}`;
+            if (used.has(vk) || localSeen.has(vk)) continue;
+            localSeen.add(vk);
             const around = vertexCells(g, vx, vy).filter((x) => x >= 0);
             if (around.length < 2) continue;
             const count = new Set(around.map((x) => labels[x])).size;
@@ -312,7 +354,6 @@ export function deriveClueUnits(g: Grid, labels: Labels, rng: Rng, opt: ClueOpti
           }
         }
         for (const [vx, vy, count] of rng.shuffle(verts).slice(0, perRegion)) {
-          if (used.has(`${vx},${vy}`)) continue;
           used.add(`${vx},${vy}`);
           units.push({ kind: 'watchtower', clues: [{ type: 'watchtower', x: vx, y: vy, count }] });
         }
@@ -345,28 +386,15 @@ export function deriveClueUnits(g: Grid, labels: Labels, rng: Rng, opt: ClueOpti
  * placing them on the tips.
  */
 export function roseSymbolCells(g: Grid, region: number[], k: number, rng: Rng, forced: boolean): number[] | null {
-  const inRegion = new Set(region);
   if (!forced) {
+    const inRegion = new Set(region);
     const foreign = (c: number) => g.adj[c].filter((n) => !inRegion.has(n)).length;
     return rng.shuffle(region.slice()).sort((a, b) => foreign(a) - foreign(b)).slice(0, k);
   }
-  const connectedWithout = (skip: number): boolean => {
-    const start = region.find((c) => c !== skip);
-    if (start === undefined) return true;
-    const seen = new Set([start]);
-    const stack = [start];
-    while (stack.length) {
-      const c = stack.pop()!;
-      for (const n of g.adj[c]) if (n !== skip && inRegion.has(n) && !seen.has(n)) {
-        seen.add(n);
-        stack.push(n);
-      }
-    }
-    return seen.size === region.length - 1;
-  };
-  const tips = region.length === 1 ? region.slice() : region.filter((c) => connectedWithout(c));
+  const tips = findTips(g, region);
   if (tips.length > k) return null;
-  const rest = rng.shuffle(region.filter((c) => !tips.includes(c)));
+  const tipSet = new Set(tips);
+  const rest = rng.shuffle(region.filter((c) => !tipSet.has(c)));
   return [...tips, ...rest.slice(0, k - tips.length)];
 }
 

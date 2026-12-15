@@ -1,6 +1,18 @@
 # Changelog
 
-Changes since commit `1a94530`:
+## v1.2.0 (since commit `f858172`)
+
+### Fixed
+- **Non-stacking border markers**: Prevented `gemini`/`delta` and `inequality`/`difference` clues from stacking on the same edge (`usedEdges`), alternating `inequality`/`difference` across edges when both are active.
+- **Guaranteed requested cell-clue coverage**: Ensured every requested cell-clue kind appears at least once when there are enough regions (`clues.ts`), and deduplicated per-region watchtower candidate vertices.
+- **Constraint-aware partitioning**: Enforced `noCross` (diagonal margins), `noRectangles`, `sizeSeparation`, `distinctNeighbours`, and `distinctShapes` in `loopyPartition`; enforced active constraints during small-region merging in `growPartition` and in `pairPartition`; fixed `hasBrickyCrossAt` 4-wall vertex detection, `tileWithHoles` `noCross` handling, `catalogBank` rectangle/random fallbacks, `shapeBank + mismatch` hole punching (`punchToAtMost`), and avoided forcing `distinctSizes` when `gemini` is active.
+
+### Performance & Large-Board Generation
+- **Faster core generator primitives**: Added O(|region|) Tarjan `findTips` for `roseSymbolCells`/`tipCount`, dead-pocket pruning and reusable shuffle buffers in `tilePartition`/`tileWithHoles`, reusable stamp/DFS buffers with incremental `isNiceAfterRemoval` in `mask.ts`, and lazily compiled fast checkers in `WitnessStore` (also filtering weakened clue candidates).
+- **Large-board (`>= 12×12`) high-difficulty improvements**: Enabled `distinctSizes` up front for large non-`boxy`/non-`gemini` `areaNumber` boards, scaled per-attempt `minDeadline` with board area and `maxMs`, skipped doomed Stage 2 multi-clue/multi-wall chunks after Stage 1 direct pruning, prioritized 2+-clue regions first in Stage 2, and added a 24-node `probeAltSolution` DFS pre-check before the first `lookahead()` round (`logical.ts`).
+- **Non-`areaNumber` large-board improvements**: Added a bounded solution-guided `checkPinned()` fast-path (`maxBifurcations: 2`, 400 ms), relaxed default `maxClues` to `0.62×` active cells on large `fenceShape` boards, and added an adjacent-distinct-shape fallback (`distinctShapesAdj`) for large `shapeBank`/`compass` boards.
+
+## v1.1.0 (since commit `1a94530`)
 
 ### Added
 - **Compass rule in puzzle generator & solver**: Added full constraint propagation (`CompassRule`), clue derivation (including partial-direction weakening and Solitude support), Generator UI checkbox, True Random support, and localized hints (ZH/EN/KO).
