@@ -1,5 +1,7 @@
 import { createEngine, initialState, verify, type Engine } from './engine.ts';
-import { cellXY, edgeBetween, type Grid } from './grid.ts';
+import { cellXY, edgeBetween, neighbourInDirection, type Grid } from './grid.ts';
+import { fenceRotations } from './rules/foreign.ts';
+import { matchIntro, matchEvidence, explainMatch, type MatchEvidence } from './matchNotes.ts';
 import { allDeductions, SKILL_WEIGHT } from './logical.ts';
 import { directRound } from './engine.ts';
 import type { Deduction } from './rules/rule.ts';
@@ -51,6 +53,8 @@ export interface ContradictionChain {
   afterAssumptionEdges: Uint8Array;
   steps: ContradictionSubStep[];
   conflictRule: string;
+  clueCell?: number;
+  linkedSides?: [number, number];
   conflictEdges: WalkthroughFocusEdge[];
   conflictCells: number[];
   conflictVertices: WalkthroughVertexRef[];
@@ -71,6 +75,7 @@ export interface WalkthroughStep {
   focusEdges: WalkthroughFocusEdge[];
   focusVertices: WalkthroughVertexRef[];
   contradictionChain?: ContradictionChain;
+  matchEvidence?: MatchEvidence;
 }
 
 export interface ContradictionChainExplanation {
@@ -131,6 +136,10 @@ export const TECHNIQUE_TO_LESSON: Record<string, string> = {
   'region-options': 'shapeFilter',
   'owner-quota': 'solitudeEmpty',
   'both-ways': 'sealContradiction',
+  'edge-links': 'sealContradiction',
+  'strip-support': 'sealContradiction',
+  'cover-table': 'shapeFilter',
+  'tower-path': 'towerMid',
   'match-cases': 'matchDivisorParity',
   'region-cases': 'shapeFilter',
   'junction-cases': 'sealContradiction',
@@ -425,7 +434,7 @@ function clusterDeductions(
   const tech = atTier[0].technique;
   const sameTech = atTier.filter((d) => d.technique === tech);
 
-  if (tech === 'both-ways') return sameTech.filter(d => d.pivot === sameTech[0].pivot);
+  if (tech === 'both-ways' || tech === 'edge-links') return sameTech.filter(d => d.pivot === sameTech[0].pivot);
   if (tech === 'lookahead' || tech === 'bifurcation' || sameTech.length === 1) return [sameTech[0]];
 
   // Consecutive / same-round applications of a simple skill apply together in one step.
@@ -581,7 +590,7 @@ function traceContradictionChain(
   clueIndex: ClueIndex,
   forcedEdge: number,
   forcedVal: 1 | 2,
-): ContradictionChain {
+): ContradictionChain | undefined {
   const g = engine.grid;
   const assumeVal: 1 | 2 = forcedVal === WALL ? JOIN : WALL;
   const assumeRole: WalkthroughEdgeRole = assumeVal === WALL ? 'assume-wall' : 'assume-join';
@@ -607,20 +616,35 @@ function traceContradictionChain(
   const subSteps: ContradictionSubStep[] = [];
   const maxSubSteps = Math.min(200, Math.max(60, g.edges));
   let conflictRule = 'rule';
-  let conflictEdges: WalkthroughFocusEdge[] = [{ edge: forcedEdge, role: 'conflict' }];
-  let conflictCells: number[] = [g.edgeA[forcedEdge], g.edgeB[forcedEdge]];
+  let conflictEdges: WalkthroughFocusEdge[] = [];
+  let conflictCells: number[] = [];
+  const failure: { cell?: number } = {};
+  let linkedSides: [number, number] | undefined;
   let conflictVertices: WalkthroughVertexRef[] = [];
 
   for (let round = 0; round < maxSubSteps; round++) {
     const ds: Deduction[] = [];
-    const failedRule = directRound(engine, sim, ds);
+    const failedRule = directRound(engine, sim, ds, false, failure);
     if (failedRule !== null) {
       conflictRule = failedRule;
-      const prev = subSteps[subSteps.length - 1];
-      if (prev) {
-        conflictCells = prev.focusCells.slice(0, 10);
-        conflictEdges = prev.deducedEdges.map((ch) => ({ edge: ch.edge, role: 'conflict' }));
-        conflictVertices = prev.focusVertices;
+      const cell = failure.cell;
+      if (cell !== undefined) {
+        conflictCells = [cell];
+        const clue = engine.puzzle.clues.find(c => c.type === 'fenceShape' && c.cell === cell);
+        if (failedRule === 'fenceShape' && clue?.type === 'fenceShape') {
+          const rots = fenceRotations(clue.sides);
+          const ns = [0, 1, 2, 3].map(d => neighbourInDirection(g, cell, d));
+          // If every rotation separates these sides, a joined path between
+          // their neighbours is itself a complete local proof.
+          pairs: for (let i = 0; i < 4; i++) for (let j = i + 1; j < 4; j++) {
+            const a = ns[i], b = ns[j];
+            if (a < 0 || b < 0 || sim.compOf[a] !== sim.compOf[b]) continue;
+            if (rots.some(r => ((r >> i) & 1) === ((r >> j) & 1))) continue;
+            linkedSides = [a, b];
+            conflictEdges = [a, b].map(n => ({ edge: edgeBetween(g, cell, n), role: 'conflict' }));
+            break pairs;
+          }
+        }
       }
       break;
     }
@@ -653,12 +677,7 @@ function traceContradictionChain(
       if (sim.isComplete() && !verify(engine, sim.labels())) {
         conflictRule = 'verify';
       }
-      const prev = subSteps[subSteps.length - 1];
-      if (prev) {
-        conflictCells = prev.focusCells.slice(0, 10);
-        conflictEdges = prev.deducedEdges.map((ch) => ({ edge: ch.edge, role: 'conflict' }));
-        conflictVertices = prev.focusVertices;
-      }
+      else return undefined;
       break;
     }
 
@@ -707,10 +726,13 @@ function traceContradictionChain(
     });
   }
 
+  if (conflictRule === 'rule') return undefined;
   return {
     assumption: { edge: forcedEdge, value: assumeVal },
     initialEdges,
     afterAssumptionEdges,
+    clueCell: failure.cell,
+    linkedSides,
     steps: subSteps,
     conflictRule,
     conflictEdges,
@@ -789,11 +811,19 @@ export function buildWalkthrough(puzzle: Puzzle, opts: BuildWalkthroughOptions =
 
   let usedSearchFallback = false;
   let searchSolution: Labels | null = null;
+  const stripMemo = { computed: false, marks: [] };
+  // A mapping can justify several nearby edges at once. Present each
+  // separately, retaining the snapshot that proved the rest of this batch.
+  let twins: { snapshot: State; marks: Deduction[] } | undefined;
 
   while (!state.isComplete() && steps.length < maxSteps) {
     if (deadlineMs !== undefined && Date.now() >= deadlineMs) break;
 
-    const deds = allDeductions(engine, state);
+    let placementState: State = twins?.snapshot ?? state;
+    const deds: Deduction[] | null = twins?.marks ??
+      allDeductions(engine, state, work => { placementState = work; }, deadlineMs, stripMemo);
+    twins = undefined;
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs && !deds?.length) break;
     if (deds === null) {
       return {
         solved: false,
@@ -809,6 +839,12 @@ export function buildWalkthrough(puzzle: Puzzle, opts: BuildWalkthroughOptions =
       const tech = batch[0].technique;
       const tier = batch[0].tier;
       const pending = batch.filter((d) => state.edge[d.edge] === UNKNOWN);
+      // One concrete witness explains one edge. Leave unrelated overlaps
+      // for the next step, where the new mark can simplify the argument.
+      if (tech === 'match-twins' && pending.length > 1) {
+        twins = { snapshot: placementState, marks: pending.splice(1) };
+      }
+      if (tech === 'shape-place' && puzzle.clues.some(c => c.type === 'match')) pending.splice(1);
       if (pending.length === 0) continue;
 
       if (SIMPLE_BATCH_TECHNIQUES.has(tech)) {
@@ -846,7 +882,7 @@ export function buildWalkthrough(puzzle: Puzzle, opts: BuildWalkthroughOptions =
           }
           if (state.isComplete() || (deadlineMs !== undefined && Date.now() >= deadlineMs)) break;
 
-          const nextDeds = allDeductions(engine, state);
+          const nextDeds = allDeductions(engine, state, undefined, deadlineMs, stripMemo);
           if (nextDeds === null) {
             return { solved: false, broken: true, usedSearchFallback, initialEdges, steps };
           }
@@ -894,6 +930,7 @@ export function buildWalkthrough(puzzle: Puzzle, opts: BuildWalkthroughOptions =
       );
 
       if (pending[0].pivot !== undefined) focusEdges.push({ edge: pending[0].pivot, role: 'context' });
+      const evidence = puzzle.clues.some(c => c.type === 'match') ? matchEvidence(placementState, pending[0]) : undefined;
       const beforeEdges = state.edge.slice();
       for (const ch of applied) {
         if (state.edge[ch.edge] === ch.value) continue;
@@ -917,6 +954,7 @@ export function buildWalkthrough(puzzle: Puzzle, opts: BuildWalkthroughOptions =
         focusEdges: synced.focusEdges,
         focusVertices,
         ...(contradictionChain ? { contradictionChain } : {}),
+        ...(evidence ? { matchEvidence: evidence } : {}),
       });
 
       if (!narrowFactsOnly(engine, state)) {
@@ -1023,6 +1061,10 @@ const TECHNIQUE_NAMES: Record<WalkthroughLang, Record<string, string>> = {
     'region-options': '连通轮廓',
     'owner-quota': '归属与配额',
     'both-ways': '两种假设的共同结论',
+    'cover-table': '区域覆盖表',
+    'strip-support': '逐行检查区域连接',
+    'edge-links': '连锁推理',
+    'tower-path': '瞭望塔对角通路',
     'match-cases': '同形面积分类',
     'region-cases': '逐个封闭候选区域',
     'junction-cases': '交点分类',
@@ -1081,6 +1123,10 @@ const TECHNIQUE_NAMES: Record<WalkthroughLang, Record<string, string>> = {
     'region-options': 'Connected outlines',
     'owner-quota': 'Owner budgets',
     'both-ways': 'Both choices agree',
+    'cover-table': 'Compare complete outlines',
+    'strip-support': 'Compare connections across a cut',
+    'edge-links': 'Linked implications',
+    'tower-path': 'Watchtower diagonal path',
     'match-cases': 'Common area cases',
     'region-cases': 'Compare complete regions',
     'junction-cases': 'Junction patterns',
@@ -1139,6 +1185,10 @@ const TECHNIQUE_NAMES: Record<WalkthroughLang, Record<string, string>> = {
     'region-options': '연결된 윤곽',
     'owner-quota': '주인별 한도',
     'both-ways': '두 경우의 공통 결론',
+    'cover-table': '영역 배치표',
+    'strip-support': '줄별 연결 비교',
+    'edge-links': '연쇄 추론',
+    'tower-path': '감시탑 대각선 경로',
     'match-cases': '공통 넓이 비교',
     'region-cases': '구역 후보 비교',
     'junction-cases': '꼭짓점 배치 비교',
@@ -1200,6 +1250,10 @@ const TECHNIQUE_REASONS: Record<WalkthroughLang, Record<string, string>> = {
     'region-options': '列出包含起始块的全部可行连通区域。所有轮廓在此边都一致。',
     'owner-quota': '先把只能归属某个符号的格子计入其面积和方向配额，再比较两侧可选的符号。',
     'both-ways': '把同一条待定边分别设为墙和连接。两种假设都推出这里的同一个结果。',
+    'cover-table': '从候选最少的格子开始，逐格合并可共存的区域轮廓，去掉重叠或违反形状条件的组合。只画所有保留组合都要求的边。',
+    'strip-support': '逐行推进，记录哪些区域仍能跨过分界线、哪些已封闭。排除割断同一区域或违反线索的排列。剩下的排列都要求这些边。',
+    'edge-links': '若 A 必然推出 B，则 B 不成立时 A 也不能成立。把这些推论串起来，排除导致矛盾的标记，并保留两种情况都成立的标记。',
+    'tower-path': '塔的计数要求对角两格同区。绕过其余区域，找出连接这两格的所有路线必经的边。',
     'match-cases': '逐一检验能整除总格数的候选面积。所有未矛盾的情形都推出此边。',
     'region-cases': '分别封闭每个候选轮廓，推演周围的限制。所有可行情形的共同结果可以确定。',
     'junction-cases': '检查一个或两个相邻交点的全部边界组合。排除矛盾后，其余组合在此边上一致。',
@@ -1258,6 +1312,10 @@ const TECHNIQUE_REASONS: Record<WalkthroughLang, Record<string, string>> = {
     'region-options': 'Grow every connected outline that fits the clues. All surviving outlines agree on this edge.',
     'owner-quota': 'Count cells already reserved for each symbol against its area and compass limits. Compare the possible owners on either side.',
     'both-ways': 'Try a wall and a join at the same undecided edge. Both choices force this result elsewhere.',
+    'cover-table': 'Start with a cell with few options. Combine its possible outlines with those for the next required cell. Drop overlaps and incompatible shapes. Keep only marks required in every remaining combination.',
+    'strip-support': 'Sweep one row or column at a time. Track which pieces can still connect across the cut. Discard arrangements that strand a piece or break a clue. All remaining arrangements agree on these edges.',
+    'edge-links': 'If A forces B, ruling out B also rules out A. Combine these links to reject a conflicting mark or keep a consequence common to both cases.',
+    'tower-path': 'The tower count puts the diagonal cells in one region. Avoid the other cells at the tower. Every path between the diagonal cells needs this edge.',
     'match-cases': 'Try each allowed common area that divides the board. Every surviving size forces this edge.',
     'region-cases': 'Seal each candidate outline in turn and follow its effects on nearby clues. Keep only conclusions shared by all surviving cases.',
     'junction-cases': 'Test all border patterns around one or two neighboring junctions. Every pattern that avoids contradiction gives this result.',
@@ -1316,6 +1374,10 @@ const TECHNIQUE_REASONS: Record<WalkthroughLang, Record<string, string>> = {
     'region-options': '단서에 맞는 모든 연결된 윤곽에서 이 변의 상태가 같습니다.',
     'owner-quota': '각 기호에 속해야 하는 칸을 넓이와 나침반 한도에 반영한 뒤 양쪽의 가능한 주인을 비교합니다.',
     'both-ways': '한 변을 막거나 이어 보아도 두 경우 모두 이 변의 결론이 같습니다.',
+    'cover-table': '후보가 적은 칸부터 가능한 윤곽을 다음 칸의 후보와 조합합니다. 겹치거나 모양 조건을 어기는 경우를 빼고 남은 모든 조합에서 일치하는 변만 표시합니다.',
+    'strip-support': '한 줄씩 진행하며 경계 너머로 연결할 조각을 기록합니다. 조각이 고립되거나 단서를 어기는 배치를 제외하면 이 변의 표시가 일치합니다.',
+    'edge-links': 'A이면 B일 때 B가 불가능하면 A도 불가능합니다. 이 관계를 이어 모순을 지우거나 두 경우의 공통 결과를 남깁니다.',
+    'tower-path': '감시탑 수에 따라 대각선 두 칸은 같은 구역입니다. 다른 칸들을 피해 두 칸을 잇는 모든 경로가 이 변을 지납니다.',
     'match-cases': '전체 넓이의 약수인 후보를 각각 적용하면 남은 모든 경우에서 이 변이 정해집니다.',
     'region-cases': '각 윤곽을 닫고 주변 단서를 적용해 남은 모든 경우에 공통인 결론을 사용합니다.',
     'junction-cases': '인접한 꼭짓점 한두 곳의 경계 배치를 모두 비교합니다. 모순이 없는 모든 경우에서 결과가 같습니다.',
@@ -1484,9 +1546,8 @@ export function explainContradictionChain(
   const ruleNames = RULE_LABELS[lang];
   const assumePair = edgePairText(g, chain.assumption.edge);
   const conclPair = edgePairText(g, chain.conclusion.edge);
-  const conflictTarget = chain.conflictEdges.length
-    ? chain.conflictEdges.slice(0, 2).map((fe) => edgePairText(g, fe.edge)).join(', ')
-    : assumePair;
+  const conflictTarget = chain.clueCell !== undefined ? formatCoord(g, chain.clueCell)
+    : chain.conflictEdges.map(fe => edgePairText(g, fe.edge)).join(', ');
   const conflictLabel = ruleNames[chain.conflictRule] ?? names[chain.conflictRule] ?? chain.conflictRule;
 
   const assumptionText =
@@ -1508,12 +1569,28 @@ export function explainContradictionChain(
     return { title: tName, detail };
   });
 
-  const conflictText =
+  let conflictText =
     lang === 'zh'
       ? `矛盾：在 ${conflictTarget} 处违反了「${conflictLabel}」`
       : lang === 'ko'
         ? `모순: ${conflictTarget} 부근에서 '${conflictLabel}'에 위배됨`
         : `Contradiction: violates ${conflictLabel} around ${conflictTarget}`;
+  if (chain.linkedSides) {
+    const [a, b] = chain.linkedSides.map(c => formatCoord(g, c));
+    conflictText = lang === 'zh'
+      ? `${a} 和 ${b} 已连成同一区域。因此 ${conflictTarget} 朝向它们的两边必须同时有墙或同时连通。但该格的旋转栅栏无论怎样转，这两边总是一边有墙、一边连通。`
+      : lang === 'ko'
+        ? `${a}와 ${b}는 같은 구역입니다. 따라서 ${conflictTarget}에서 두 칸을 향한 변은 모두 벽이거나 모두 열려야 합니다. 하지만 울타리를 어떻게 돌려도 둘 중 한 변만 벽입니다.`
+        : `${a} and ${b} now belong to the same region. At ${conflictTarget}, the sides facing them must both be walls or both be open. Every rotation of this fence puts a wall on exactly one of those sides.`;
+  } else if (chain.clueCell !== undefined && chain.conflictRule === 'fenceShape') {
+    conflictText = lang === 'zh' ? `${conflictTarget} 的栅栏没有任何旋转方向能同时满足现有边界和区域限制。`
+      : lang === 'ko' ? `${conflictTarget}의 울타리를 어떻게 돌려도 경계와 구역 조건을 동시에 만족할 수 없습니다.`
+      : `No rotation of the fence at ${conflictTarget} fits the borders and region constraints.`;
+  } else if (!conflictTarget) {
+    conflictText = lang === 'zh' ? `继续推导将无法满足「${conflictLabel}」。`
+      : lang === 'ko' ? `이 가정에서는 ${conflictLabel} 조건을 만족할 수 없습니다.`
+      : `The resulting regions cannot satisfy ${conflictLabel}.`;
+  }
 
   const conclusionText =
     lang === 'zh'
@@ -1534,11 +1611,13 @@ export function explainWalkthroughStep(
   const names = TECHNIQUE_NAMES[lang];
   const reasons = TECHNIQUE_REASONS[lang];
   const title = names[step.technique] ?? step.technique;
-  const reason = reasons[step.technique] ?? '';
+  const reason = step.matchEvidence ? explainMatch(step.matchEvidence, g, lang) : reasons[step.technique] ?? '';
+  const intro = step.index === 0 && puzzle.clues.some(c => c.type === 'match') ? matchIntro(puzzle, g, lang) + '\n' : '';
   const { actionLabel, coordsText } = summarizeChanges(lang, g, step.deducedEdges);
 
   if (step.contradictionChain) {
     const ce = explainContradictionChain(step.contradictionChain, puzzle, g, lang);
+    ce.assumptionText = intro + ce.assumptionText;
     const chainSummary = [
       ce.assumptionText,
       ...ce.subSteps.map((s, idx) => `${idx + 1}. ${s.detail}`),
@@ -1570,11 +1649,10 @@ export function explainWalkthroughStep(
         ? `${locationHint}${reason} 위치: ${coordsText}.`
         : `${locationHint}${reason} Target: ${coordsText}.`;
 
-  void puzzle;
   return {
     title,
     actionLabel,
-    summary,
+    summary: intro + summary,
     lessonId: step.lessonId,
   };
 }

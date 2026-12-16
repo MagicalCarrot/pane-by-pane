@@ -346,7 +346,18 @@ export class PairShapeRule implements Rule {
     const compById = state.compById;
     const edges = this.edges;
     const isGemini = this.kind === 'gemini';
-    const maxTwinArea = Math.floor(g.activeCount / 2);
+    let maxTwinArea = Math.floor(g.activeCount / 2);
+    if (isGemini) {
+      // Two copies must leave either no cells or enough for another
+      // region. A larger exact clue cannot belong to either copy.
+      let min=Infinity, largest=0;
+      for(const c of state.comps.values()){
+        min=Math.min(min,c.lo);
+        largest=Math.max(largest,c.lo);
+      }
+      if(g.activeCount % 2 || this.deltaEdges.length) maxTwinArea = Math.floor((g.activeCount-min)/2);
+      if(largest>maxTwinArea) maxTwinArea=Math.floor((g.activeCount-largest)/2);
+    }
     for (let i = 0; i < edges.length; i++) {
       const e = edges[i];
       let A = compById[compOf[edgeA[e]]]!;
@@ -732,7 +743,7 @@ export class MatchRule implements Rule {
 
     this.exactSize = lo === hi ? lo : null;
 
-    if (commonShapes === null && hi <= 6) {
+    if (commonShapes === null && (hi <= 6 || (lo === 7 && hi === 7))) {
       commonShapes = new Set();
       for (let n = lo; n <= hi; n++) {
         if (pocketGcd % n) continue;

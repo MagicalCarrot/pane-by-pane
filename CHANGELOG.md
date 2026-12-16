@@ -1,5 +1,64 @@
 # Changelog
 
+## Unreleased — Walkthrough and logical solver (since f065a6a)
+
+### Fixed
+
+- Opening a walkthrough freezes the timer before the first calculation. Closing it resumes an unfinished puzzle and leaves a completed puzzle stopped. Rewinding marks later steps as upcoming. An incomplete trace ends with an explicit notice.
+- Contradiction chains distinguish the assumed edge from the failing clue. In #0618, joining R7C2 to R7C3 connects R7C3 and R6C2. The two sides facing them at R6C3 must agree, but every fence rotation requires exactly one of those sides to be a wall. The walkthrough highlights both sides.
+
+### Added and changed
+
+- Match walkthroughs start with the playable area, list its divisors and explain exclusions from the clues. #0254 illustrates 20 cells with area 4. #0960 shows how two Rose symbols divide 92 cells into two pieces of 46, then follows the coordinate mapping between pieces. Shape overlaps and congruent halves show one target edge per explanation. Unresolved areas stay visible as candidates.
+- Added linked edge implications (`edge-links`), forced Watchtower paths (`tower-path`), comparison of connected fragments across a cut (`strip-support`) and combinations of compatible outlines (`cover-table`). The tables only use complete comparisons. Added technique weights, guide links and English, Simplified Chinese and Korean walkthrough text.
+- Strengthened two-region constraints, Gemini area bounds and Match template checks. Rose uses cycle membership to skip impossible two-edge cuts and checks remaining candidates for bridges. The walkthrough reuses nearby deductions from the same proven mapping.
+
+### Verification
+
+Ran `node scripts/benchmark-solver.ts` on all 1,229 official Betaller puzzles in both modes. Each puzzle kept the 2.5-second limit and the existing search depth. The benchmark checks answers against the rules and reference partitions after solving. Rule groups overlap.
+
+| Metric | f065a6a | This pass |
+| --- | ---: | ---: |
+| Logical solves | 1,127 (91.7%) | **1,168 (95.0%)** |
+| Direct-only solves | 538 (43.8%) | 566 (46.1%) |
+| False contradictions / incorrect answers | 0 / 0 | 0 / 0 |
+| Logical timeouts | 34 | 20 |
+| Mean logical time | 191.00 ms | 164.18 ms |
+| Mean direct-only time | 17.25 ms | 16.44 ms |
+| Exact star matches | 517 (42.1%) | 522 (42.5%) |
+| Within one star | 1,080 (87.9%) | 1,082 (88.0%) |
+| Mean absolute star error | 0.721 | 0.714 |
+
+| Rule | Previous logical | Current logical | Current timeouts |
+| --- | ---: | ---: | ---: |
+| `areaNumber` | 193/218 (88.5%) | 201/218 (92.2%) | 1 |
+| `boxy` | 57/65 (87.7%) | 62/65 (95.4%) | 0 |
+| `bricky` | 92/96 (95.8%) | 92/96 (95.8%) | 1 |
+| `compass` | 104/129 (80.6%) | 117/129 (90.7%) | 6 |
+| `delta` | 93/99 (93.9%) | 97/99 (98.0%) | 1 |
+| `difference` | 67/70 (95.7%) | 67/70 (95.7%) | 2 |
+| `fenceShape` | 161/170 (94.7%) | 165/170 (97.1%) | 1 |
+| `gemini` | 103/117 (88.0%) | 109/117 (93.2%) | 3 |
+| `inequality` | 66/72 (91.7%) | 68/72 (94.4%) | 2 |
+| `loopy` | 70/78 (89.7%) | 73/78 (93.6%) | 2 |
+| `match` | 33/40 (82.5%) | 36/40 (90.0%) | 1 |
+| `mingle` | 96/98 (98.0%) | 97/98 (99.0%) | 1 |
+| `mismatch` | 88/99 (88.9%) | 92/99 (92.9%) | 4 |
+| `nonBoxy` | 67/70 (95.7%) | 68/70 (97.1%) | 0 |
+| `polyomino` | 160/171 (93.6%) | 161/171 (94.2%) | 4 |
+| `range` | 269/292 (92.1%) | 275/292 (94.2%) | 7 |
+| `rose` | 156/182 (85.7%) | 168/182 (92.3%) | 8 |
+| `shapeBank` | 236/236 (100.0%) | 236/236 (100.0%) | 0 |
+| `sizeSeparation` | 81/90 (90.0%) | 82/90 (91.1%) | 2 |
+| `solitude` | 71/87 (81.6%) | 82/87 (94.3%) | 4 |
+| `watchtower` | 70/85 (82.4%) | 80/85 (94.1%) | 1 |
+
+All 21 official groups reached 90%. The final run retained all prior solves and added 41, including Match #0383, #0763 and #1001. Of 61 unresolved puzzles, 41 stalled and 20 timed out. Match and Compass have no spare solves above the minimum needed. Timing varies with load. An earlier run alongside the test suite timed out on Compass #1067. After deferring Rose cut checks when simpler marks were available, #1067 took 1.81 seconds in the final run. Rating thresholds stayed unchanged.
+
+The separate synthetic fixed-orientation Palisade sample (`--fixed-fences`) solved 136/170 directly and 166/170 logically, with zero wrong answers, false contradictions or timeouts. This sample adds orientation information from the reference partitions and is excluded from official totals.
+
+All 205 automated tests passed, including regression cases for the fence explanation, Match reasoning in three languages and exhaustive small-board comparisons in eight sweep directions. Typechecking, production builds and isolated Electron checks passed. The desktop checks verified rewind labels, timer behavior and preservation of player progress.
+
 ## Unreleased — Cross-rule solver improvements
 
 ### Added

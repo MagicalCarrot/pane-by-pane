@@ -65,6 +65,7 @@ export interface Step {
 }
 
 export interface PropagateOptions {
+  failure?: { rule?: string; cell?: number };
   /** Apply only the lowest available tier per round and record each round. */
   stepwise?: boolean;
   steps?: Step[];
@@ -119,10 +120,13 @@ function apply(state: State, ds: Deduction[], opts: PropagateOptions): boolean {
 }
 
 /** Run another direct pass if only facts changed. Returns the first failing rule. */
-export function directRound(engine: Engine, state: State, out: Deduction[], small = false): string | null {
+export function directRound(engine: Engine, state: State, out: Deduction[], small = false, failure?: { cell?: number }): string | null {
   for (;;) {
     const version = state.version;
-    for (const r of engine.rules) if (!r.propagate(state, out)) return r.kind;
+    for (const r of engine.rules) {
+      if (!r.propagate(state, out, failure)) return r.kind;
+      if (failure) failure.cell = undefined;
+    }
     if (out.length || state.isComplete()) return null;
     if (state.version !== version) continue;
     for (const r of engine.rules) {
@@ -145,7 +149,11 @@ export function propagate(engine: Engine, state: State, opts: PropagateOptions =
     out.length = 0;
     const v0 = state.version;
     const u0 = state.unknownCount;
-    if (directRound(engine, state, out, !!settledRef)) return false;
+    const failed = directRound(engine, state, out, !!settledRef, opts.failure);
+    if (failed) {
+      if (opts.failure) opts.failure.rule = failed;
+      return false;
+    }
     if (out.length && !apply(state, out, opts)) return false;
     if (maxEdges !== undefined && settledRef && settledRef.count >= maxEdges) return true;
     // Fixpoint: no edge set and no fact narrowed this round.

@@ -2316,6 +2316,8 @@ button.color-swatch.color-swatch-auto.active {
 }
 
 .wt-bubble-text {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
   margin: 5px 0 6px;
   font-size: 12.5px;
   line-height: 1.45;

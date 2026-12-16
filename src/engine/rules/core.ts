@@ -430,7 +430,7 @@ export class CoreRule implements Rule {
     return c;
   }
 
-  propagate(state: State, out: Deduction[]): boolean {
+  propagate(state: State, out: Deduction[], failure?: { cell?: number }): boolean {
     this.ensureRuleHooks();
     const skipPockets = this.skipPocketsOnce;
     this.skipPocketsOnce = false;
@@ -468,6 +468,7 @@ export class CoreRule implements Rule {
     const open: number[] = [];
     const compById = state.compById;
     const checkComp = (comp: Comp): boolean => {
+      if (failure) failure.cell = comp.cells[0];
       const size = comp.cells.length;
       open.length = 0;
       for (let ci = 0; ci < size; ci++) {
@@ -626,8 +627,10 @@ export class CoreRule implements Rule {
         const comp = compById[ids[i]];
         if (comp && !checkComp(comp)) return false;
       }
+      if (failure) failure.cell = undefined;
       if (!this.areaBudget(state, push, scratch, cStamp)) return false;
     }
+    if (failure) failure.cell = undefined;
     return skipPockets ? true : this.pockets(state, push);
   }
 

@@ -5,7 +5,8 @@ import type { CompassRule } from './foreign.ts';
 
 /** Enumerate connected regions by including/excluding the next frontier
  * component. No partial list is ever used as a complete list of options. */
-export function regionOptions(state: State, rules: Rule[], out: Deduction[], small: boolean, lists?: number[][][]): boolean {
+export function regionOptions(state: State, rules: Rule[], out: Deduction[], small: boolean, lists?: number[][][],
+  catalog?: { ids: Set<number>; deadline: number }): boolean {
   const g = state.grid;
   const hooks = rules.filter(r => r.placementConflict);
   const compass = rules.find(r => r.kind === 'compass') as CompassRule | undefined;
@@ -15,8 +16,11 @@ export function regionOptions(state: State, rules: Rule[], out: Deduction[], sma
   const cells: number[] = [];
   const frontier: number[] = [];
   const possible = new Uint32Array(g.cells);
-  let total = lists ? 60000 : small ? 400 : 18000;
+  let total = catalog ? 900000 : lists ? 60000 : small ? 400 : 18000;
   for (const base of state.comps.values()) {
+    if (catalog && !catalog.ids.has(base.id)) continue;
+    if (catalog && Date.now() >= catalog.deadline) return false;
+    if (catalog && state.isClosed(base)) lists!.push([base.cells.slice()]);
     if (state.isClosed(base)) continue;
     if (lists && base.plc && base.plc.length <= 64) {
       lists.push(base.plc.map(p => [...p.cells]));
@@ -25,12 +29,14 @@ export function regionOptions(state: State, rules: Rule[], out: Deduction[], sma
     if (!lists && (base.shapes || base.hi > 64 ||
       (small && base.hi > 5) || (base.hi > 8 && base.lo <= 1 && base.cells.length < 2))) continue;
     const options: number[][] = [];
-    let budget = Math.min(total, lists ? 2500 : small ? 48 : 800);
+    const limit = catalog ? 25000 : 64;
+    let budget = Math.min(total, catalog ? 300000 : lists ? 2500 : small ? 48 : 800);
     const start = budget;
     let count = 0, min = Infinity, max = 0;
     possible.fill(0);
     const visit = (id: number, index: number, lo: number, hi: number): void => {
       if (--budget < 0) return;
+      if (catalog && (budget & 2047) === 0 && Date.now() >= catalog.deadline) { budget = -1; return; }
       const comp = state.compById[id]!;
       lo = Math.max(lo, comp.lo);
       hi = Math.min(hi, comp.hi);
@@ -66,7 +72,7 @@ export function regionOptions(state: State, rules: Rule[], out: Deduction[], sma
           }
         }
         if (valid) {
-          if (lists && count < 64) options.push(cells.slice());
+          if (lists && count < limit) options.push(cells.slice());
           count++;
           min = Math.min(min, cells.length);
           max = Math.max(max, cells.length);
@@ -85,7 +91,8 @@ export function regionOptions(state: State, rules: Rule[], out: Deduction[], sma
     status[base.id] = 0;
     total -= start - budget;
     if (lists) {
-      if (budget >= 0 && count && count <= 64) lists.push(options);
+      if (budget >= 0 && count && count <= limit) lists.push(options);
+      else if (catalog) return false;
       if (total <= 0) break;
       continue;
     }

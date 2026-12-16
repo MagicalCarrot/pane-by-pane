@@ -207,7 +207,7 @@ function updateTimerUi(): void {
   timerToggleBtn.textContent = label;
   timerToggleBtn.title = label;
   timerToggleBtn.setAttribute('aria-label', label);
-  timerToggleBtn.disabled = !current || timerSolved;
+  timerToggleBtn.disabled = !current || timerSolved || walkthrough.isActive();
   pauseOverlayEl.hidden = !timerPaused;
   goalAreaEl.classList.toggle('is-paused', timerPaused);
 }
@@ -221,7 +221,7 @@ function stopTimerInterval(): void {
 }
 
 function startTimerInterval(): void {
-  if (timerInterval !== null || timerPaused || timerSolved || !current) return;
+  if (timerInterval !== null || timerPaused || timerSolved || !current || walkthrough.isActive()) return;
   timerLastTick = Date.now();
   timerInterval = window.setInterval(() => {
     timerDisplayEl.textContent = formatTimer(currentElapsedMs());
@@ -347,6 +347,8 @@ const walkthrough = createWalkthroughController({
   onStateChange: () => {
     updateButtons();
     refreshStatus();
+    if (!walkthrough.isActive()) startTimerInterval();
+    updateTimerUi();
     board.layout();
   },
 });
@@ -1417,7 +1419,7 @@ function refreshStatus(): void {
     }
   }
   board.setComplete(c.done && !board.reveal && !hypothesis);
-  setTimerSolved(c.done && !board.reveal && !hypothesis);
+  if (!walkthrough.isActive()) setTimerSolved(c.done && !board.reveal && !hypothesis);
   const wasDone = !doneEl.hidden;
   const showDone = c.done && !hypothesis && !walkthrough.isActive();
   doneEl.hidden = !showDone;
@@ -1572,7 +1574,13 @@ $('done-walkthrough').addEventListener('click', () => {
   resetHint();
   board.errors = new Set();
   board.errorEdges = new Set();
-  walkthrough.open(current.puzzle);
+  // Freeze before computing the trace, without showing the manual pause overlay.
+  stopTimerInterval();
+  try {
+    walkthrough.open(current.puzzle);
+  } finally {
+    if (!walkthrough.isActive()) startTimerInterval();
+  }
 });
 
 // The finished window offers the next one (same settings or another true random, fresh seed) and a share.

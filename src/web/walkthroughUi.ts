@@ -160,7 +160,7 @@ export function createWalkthroughController(opts: WalkthroughUiOptions): Walkthr
       opts.board.walkthrough = null;
       opts.board.requestDraw();
       opts.progressEl.textContent = '0 / 0';
-      opts.chatEl.replaceChildren(el('div', 'wt-bubble is-active wt-done-bubble', M.wtEmptyNote));
+      opts.chatEl.replaceChildren(el('div', 'wt-bubble is-active wt-done-bubble', result.solved ? M.wtEmptyNote : M.wtIncomplete));
       opts.firstBtn.disabled = true;
       opts.prevBtn.disabled = true;
       opts.nextBtn.disabled = true;
@@ -212,7 +212,7 @@ export function createWalkthroughController(opts: WalkthroughUiOptions): Walkthr
           const ceEdges = chain.conflictEdges.filter((fe) => fe.edge !== chain.assumption.edge);
           ceEdges.unshift({ edge: chain.assumption.edge, role: assumeRole });
           overlay = {
-            focusCells: [g.edgeA[chain.assumption.edge], g.edgeB[chain.assumption.edge]],
+            focusCells: chain.linkedSides ?? [g.edgeA[chain.assumption.edge], g.edgeB[chain.assumption.edge]],
             focusEdges: ceEdges,
             focusVertices: chain.conflictVertices,
             conflictCells: chain.conflictCells,
@@ -276,8 +276,9 @@ export function createWalkthroughController(opts: WalkthroughUiOptions): Walkthr
     opts.board.walkthrough =
       phase === 'explain'
         ? {
-            focusCells: cur.focusCells,
-            focusEdges: cur.focusEdges,
+            focusCells: [...cur.focusCells, ...(cur.contradictionChain?.linkedSides ?? [])],
+            focusEdges: [...cur.focusEdges, ...(cur.contradictionChain?.linkedSides ? cur.contradictionChain.conflictEdges : [])],
+            conflictCells: cur.contradictionChain?.conflictCells,
             focusVertices: cur.focusVertices,
             applied: false,
           }
@@ -311,11 +312,11 @@ export function createWalkthroughController(opts: WalkthroughUiOptions): Walkthr
       const head = el('div', 'wt-bubble-head');
       const num = el('span', 'wt-step-num', `#${i + 1}`);
       const title = el('strong', 'wt-skill-name', info.title);
-      const statusText = isDone ? M.wtPhaseApplied : isCurrent ? M.wtPhaseInspect : M.wtPhaseApplied;
+      const statusText = isDone ? M.wtPhaseApplied : isCurrent ? M.wtPhaseInspect : M.wtPhaseUpcoming;
       const badge = el(
         'span',
         `wt-badge${isDone ? ' is-done' : isCurrent ? ' is-pending' : ''}${s.technique === 'complete-search' ? ' is-search' : ''}`,
-        s.technique === 'complete-search' && !isDone ? M.wtSearchBadge : statusText,
+        s.technique === 'complete-search' && isCurrent && !isDone ? M.wtSearchBadge : statusText,
       );
       head.append(num, title, badge);
       card.append(head);
@@ -378,7 +379,7 @@ export function createWalkthroughController(opts: WalkthroughUiOptions): Walkthr
     }
 
     if (isCompletedAll()) {
-      bubbles.push(el('div', 'wt-bubble wt-done-bubble is-active', M.wtDoneNote));
+      bubbles.push(el('div', 'wt-bubble wt-done-bubble is-active', result.solved ? M.wtDoneNote : M.wtIncomplete));
     }
 
     opts.chatEl.replaceChildren(...bubbles);

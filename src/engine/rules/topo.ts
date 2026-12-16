@@ -769,7 +769,6 @@ export class WatchtowerRule implements Rule {
       for (let ei = 0; ei < t.edgePairs.length; ei++) {
         if (edge[t.edgePairs[ei][0]] === UNKNOWN) { hasUnknown = true; break; }
       }
-      if (!hasUnknown && !t.isFullQuad) continue;
 
       const parts =
         t.cells.length === 3 && t.count === 2
@@ -782,6 +781,7 @@ export class WatchtowerRule implements Rule {
       if (!parts) continue;
 
       let validCount = 0;
+      let only: readonly number[] | undefined;
       const edgeMaskAllSame = new Uint8Array(t.edgePairs.length).fill(1);
       const edgeMaskAllDiff = new Uint8Array(t.edgePairs.length).fill(1);
 
@@ -815,6 +815,7 @@ export class WatchtowerRule implements Rule {
         if (!ok) continue;
 
         validCount++;
+        only = p;
         for (let ei = 0; ei < t.edgePairs.length; ei++) {
           const [, a, b] = t.edgePairs[ei];
           if (p[a] === p[b]) edgeMaskAllDiff[ei] = 0;
@@ -823,6 +824,15 @@ export class WatchtowerRule implements Rule {
       }
 
       if (validCount === 0) return false;
+      // A tower may require two diagonally touching cells to meet around
+      // a hole. Every path must avoid the other groups at that tower.
+      if (validCount === 1 && only && t.count === t.cells.length - 1) {
+        const i = only.findIndex((v, k) => only!.indexOf(v) !== k);
+        const j = only.indexOf(only[i]);
+        const a = t.cells[i], b = t.cells[j];
+        if (compOf[a] !== compOf[b] && edgeBetween(state.grid, a, b) < 0 &&
+            !this.connectDiagonal(state, t, a, b, out)) return false;
+      }
       if (hasUnknown) {
         for (let ei = 0; ei < t.edgePairs.length; ei++) {
           const [e] = t.edgePairs[ei];
@@ -849,6 +859,32 @@ export class WatchtowerRule implements Rule {
       }
     }
     return false;
+  }
+
+  private connectDiagonal(state: State, tower: PreparedTower, a: number, b: number, out: Deduction[]): boolean {
+    const g = state.grid;
+    const blocked = new Uint8Array(g.cells);
+    for (const c of tower.cells) if (c !== a && c !== b) blocked[state.compOf[c]] = 1;
+    const order = new Int32Array(g.cells), low = new Int32Array(g.cells);
+    let tick = 0;
+    function visit(c: number, parent: number): boolean {
+      order[c] = low[c] = ++tick;
+      let target = c === b;
+      for (let k = 0; k < g.adj[c].length; k++) {
+        const e = g.adjEdge[c][k], n = g.adj[c][k];
+        if (e === parent || state.edge[e] === WALL || blocked[state.compOf[n]]) continue;
+        if (order[n]) low[c] = Math.min(low[c], order[n]);
+        else {
+          if (visit(n, e)) {
+            target = true;
+            if (low[n] > order[c] && !state.edge[e]) out.push({ edge: e, value: JOIN, technique: 'tower-path', tier: 3 });
+          }
+          low[c] = Math.min(low[c], low[n]);
+        }
+      }
+      return target;
+    }
+    return visit(a, -1);
   }
 
   /** Collect component IDs sharing a watchtower with both `idA` and `idB` (used by lookahead). */

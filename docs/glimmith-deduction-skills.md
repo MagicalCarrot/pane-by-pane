@@ -625,6 +625,27 @@ For example, suppose an area-three clue has only two possible outlines, {A, B, C
 
 ---
 
+## Reading the walkthrough
+
+### Match (相同)
+
+1. Count playable cells. List every divisor of that total. Each is a possible tile area until a clue or a geometric argument rules it out.
+2. Check the printed restrictions. In #0254 the 20 cells give 1, 2, 4, 5, 10 and 20. The exact area clue rules out every size except 4. In #0960 there are 92 cells and two copies of one Rose symbol. Each region needs exactly one, so there are two regions of 46 cells each.
+3. Check colors and walls. For instance, every domino uses one square of each checkerboard color. The two extra cells of one color in #0372 rule out dominoes. A printed internal wall rules out a single region.
+4. For two congruent pieces, label the piece containing the first square A. Try a partner square and orientation in B. A square without a possible predecessor must be in A. Following a mapping alternates A and B. Reject any mapping that contradicts a known join or wall. Mark an edge only when every surviving mapping agrees.
+5. For a smaller shape, place it over the anchor in every legal orientation. A neighbor always included must join the anchor if adjacent. A neighbor always excluded must be separated. When several areas remain, compare their consequences before marking anything.
+
+### Following a contradiction
+
+In #0618, suppose R7C2 and R7C3 join. That connects R7C3 to R6C2. Both touch R6C3, so the two facing sides of R6C3 must be alike. The fence there requires exactly one wall on those sides in every rotation. Reject the assumed join and draw a border.
+
+### When local moves stall
+
+- **Linked implications** (#0172). If a join forces another mark, reversing the second mark rules out the join. Follow these implications until a case conflicts or both cases give the same edge.
+- **Watchtower diagonal paths** (#0491). When opposite corners must connect, temporarily block a route. If no other route connects the corners, the missing link is required.
+- **Connections across a cut** (#1329). Sweep across the board. Keep track of fragments touching the cut and counts still needed by their clues. A fragment that loses its last contact cannot reconnect later. Keep only marks that agree across all surviving cases.
+- **Complete outlines** (#1024). List possible outlines for required cells. Cross out overlaps and incompatible shape pairs. Compare the remaining combinations. If the list is incomplete, draw no conclusion from the missing cases.
+
 ## Final search checklist
 
 1. Draw every forced border and join; never leave a proved separation unmarked.

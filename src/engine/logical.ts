@@ -5,6 +5,9 @@ import type { Deduction } from './rules/rule.ts';
 import type { WatchtowerRule } from './rules/topo.ts';
 import { chooseEdge } from './solver.ts';
 import { regionOptions } from './rules/regionOptions.ts';
+import { EdgeLinks } from './edgeLinks.ts';
+import { stripSupport } from './strip.ts';
+import { coverSupport } from './cover.ts';
 import { JOIN, UNKNOWN, WALL, type State } from './state.ts';
 import type { Labels, Puzzle } from './types.ts';
 
@@ -99,6 +102,10 @@ export const SKILL_WEIGHT: Record<string, number> = {
   'region-options': 1.22,
   'owner-quota': 1.18,
   'both-ways': 2.5,
+  'edge-links': 2.8,
+  'strip-support': 3.0,
+  'cover-table': 3.0,
+  'tower-path': 1.1,
   'match-cases': 2.8,
   'region-cases': 2.8,
   'junction-cases': 2.8,
@@ -281,6 +288,7 @@ export function solveLogically(puzzle: Puzzle | Engine, opts: LogicalOptions = {
   }
 
   let lookaheadRounds = 0;
+  let triedStrip = false;
   for (;;) {
     if (deadlineMs !== undefined && Date.now() >= deadlineMs) return finish(state);
     if (!propagate(engine, state, { stepwise: true, steps })) {
@@ -312,7 +320,8 @@ export function solveLogically(puzzle: Puzzle | Engine, opts: LogicalOptions = {
         return finish(state);
       }
     }
-    if (allowLook && !overStarCap(0, 0)) {
+    const earlyTable = !triedStrip && !knownSolution && allowBif && result.bifurcations<maxBif && preferTable(engine,state);
+    if (!earlyTable && allowLook && !overStarCap(0, 0)) {
       lookaheadRounds++;
       const looks = lookahead(engine, state, deadlineMs, knownSolution);
       if (looks.length) {
@@ -342,7 +351,11 @@ export function solveLogically(puzzle: Puzzle | Engine, opts: LogicalOptions = {
         return finish(state);
       }
     }
-    const found = bifurcate(engine, state, deadlineMs, knownSolution);
+    const tryStrip: boolean = !triedStrip && !knownSolution;
+    const strip = tryStrip ? tableDeductions(engine, state, deadlineMs) : [];
+    triedStrip ||= tryStrip;
+    if (earlyTable && !strip.length) continue;
+    const found = strip.length ? { deductions: strip, altSolution: undefined } : bifurcate(engine, state, deadlineMs, knownSolution);
     if (!found) return finish(state);
     if (found.altSolution) {
       result.altSolution = found.altSolution;
@@ -391,6 +404,10 @@ export const TECHNIQUE_LABELS: Record<string, string> = {
   'region-options': '단서에 맞는 모든 연결된 윤곽에서 이 변의 상태가 같습니다.',
   'owner-quota': '각 기호에 속해야 하는 칸을 넓이와 나침반 한도에 반영한 뒤 양쪽의 가능한 주인을 비교합니다.',
   'both-ways': '한 변을 막거나 이어 보아도 두 경우 모두 이 변의 결론이 같습니다.',
+  'edge-links': '한 변이 다른 변을 강제하면 그 반대도 역순으로 연결됩니다.',
+  'tower-path': '대각선 두 칸을 같은 구역으로 잇는 데 꼭 필요한 길입니다.',
+  'strip-support': '한 줄씩 가능한 연결을 비교하면 이 변의 표시가 같습니다.',
+  'cover-table': '겹치지 않는 배치들의 공통 경계만 표시합니다.',
   'match-cases': '전체 넓이의 약수인 후보를 각각 적용하면 남은 모든 경우에서 이 변이 정해집니다.',
   'region-cases': '각 윤곽을 닫고 주변 단서를 적용해 남은 모든 경우에 공통인 결론을 사용합니다.',
   'junction-cases': '인접한 꼭짓점 한두 곳의 경계 배치를 모두 비교합니다. 모순이 없는 모든 경우에서 결과가 같습니다.',
@@ -439,18 +456,65 @@ export function nextDeduction(engine: Engine, state: State): Deduction | null {
  * exists. Lets a UI pick among equally cheap deductions, e.g. the one nearest
  * to where the player is working.
  */
-export function allDeductions(engine: Engine, state: State): Deduction[] | null {
+function preferTable(engine: Engine, state: State): boolean {
+  const has = (kind:string)=>engine.rules.some(r=>r.kind===kind);
+  if(state.unknownCount < 40 || has('match')) return false;
+  return (has('boxy') && has('solitude')) || (has('watchtower') && has('twoRegion')) ||
+    (has('compass') && !has('gemini') && engine.puzzle.clues.some(c=>c.type==='rose' && c.symbolCount===1 ||
+      c.type==='solitude' && engine.puzzle.clues.filter(u=>u.type==='compass').length<=8));
+}
+
+function tableDeductions(engine: Engine, state: State, deadline?: number): Deduction[] {
+  const has = (name: string) => engine.rules.some(r=>r.kind === name);
+  if(has('match') || state.unknownCount<8) return [];
+  const end = Math.min(deadline ?? Infinity, Date.now()+1650);
+  const area = engine.grid.activeCount;
+  if ((has('boxy') && (has('solitude') || has('rose'))) ||
+      (has('mismatch') && (has('solitude') || area<=40)) ||
+      (has('gemini') && (area<=28 || has('solitude'))) ||
+      (has('range') && has('compass'))) {
+    const marks = coverSupport(engine, state, end);
+    if(marks.length) return marks;
+  }
+  if (!has('mismatch') && state.unknownCount >= 18 &&
+    (has('twoRegion') || has('rose') || has('solitude') ||
+      (area <= 60 && (has('watchtower') || has('compass') || has('areaNumber')))) &&
+    (has('compass') || has('watchtower') || has('areaNumber') || has('inequality') || has('fenceShape'))) {
+    if(!has('twoRegion') && has('compass') && engine.puzzle.clues.some(c=>c.type==='rose' && c.symbolCount>1))return [];
+    return stripSupport(engine,state,end);
+  }
+  return [];
+}
+
+export interface StripMemo { computed: boolean; marks: Deduction[] }
+
+export function allDeductions(engine: Engine, state: State, capture?: (work: State) => void, deadline?: number, memo?: StripMemo): Deduction[] | null {
   const work = state.clone();
   const out: Deduction[] = [];
   if (directRound(engine, work, out)) return null;
+  capture?.(work);
   if (state.isComplete()) return [];
   out.sort((a, b) => a.tier - b.tier);
   const seen = new Set<number>();
   const fresh = out.filter((d) => state.edge[d.edge] === 0 && !seen.has(d.edge) && seen.add(d.edge));
   if (fresh.length) return fresh;
-  const looks = lookahead(engine, work);
-  if (looks.length) return looks;
-  const b = bifurcate(engine, work);
+  const earlyTable = preferTable(engine,work);
+  if(!earlyTable) {
+    const looks = lookahead(engine, work, deadline);
+    if (looks.length) return looks;
+  }
+  if (!memo?.computed) {
+    const marks = tableDeductions(engine, work, deadline);
+    if (memo) { memo.computed = true; memo.marks = marks; }
+    if (marks.length) return marks;
+  }
+  const pending = memo?.marks.filter(d => !work.edge[d.edge]);
+  if (pending?.length) return pending;
+  if(earlyTable) {
+    const looks = lookahead(engine, work, deadline);
+    if (looks.length) return looks;
+  }
+  const b = bifurcate(engine, work, deadline);
   return b?.deductions ?? [];
 }
 
@@ -673,6 +737,7 @@ function bifurcate(
   }
   const large = g.edges > 220;
   const maxCandidates = large ? 48 : Infinity;
+  const links = new EdgeLinks(state);
   const forced = new Map<number, Deduction>();
   for (const e of order) {
     if (tried.has(e) || forced.has(e)) continue;
@@ -692,6 +757,7 @@ function bifurcate(
         const labels = next.labels();
         if (verify(engine, labels)) return { deductions: [], altSolution: labels };
       }
+      if (!forced.size) links.record(e, v, next);
       if (!joined) { joined = next; continue; }
       // The alternatives exhaust the possibilities. Only keep edges actually
       // resolved the same way under both, never a shared UNKNOWN.
@@ -704,6 +770,8 @@ function bifurcate(
     }
   }
   if (forced.size) return { deductions: [...forced.values()] };
+  const linked = links.refine(engine, deadlineMs);
+  if (linked.length) return { deductions: linked };
   if (deadlineMs !== undefined && Date.now() >= deadlineMs) return null;
   const deductions = regionCases(engine, state, deadlineMs);
   return deductions.length ? { deductions } : null;
@@ -716,13 +784,21 @@ function regionCases(engine: Engine, state: State, deadline?: number): Deduction
   let budget = 160;
   function compare<T>(choices: T[], apply: (s: State, choice: T) => boolean, technique: string): Deduction[] {
     let common: Uint8Array | undefined;
+    const areaCases: Deduction['areaCases'] = [];
     budget -= choices.length;
     if (budget < 0) return [];
     for (const choice of choices) {
       if (deadline !== undefined && Date.now() >= deadline) return [];
       const s = state.clone();
-      if (!apply(s, choice) || !propagate(engine, s, technique === 'match-cases' ? {} : { settledRef: { count: 0 } })) continue;
-      if (s.isComplete() && !verify(engine, s.labels())) continue;
+      const failure: { rule?: string; cell?: number } = {};
+      const viable = apply(s, choice) && propagate(engine, s, technique === 'match-cases' ? { failure } : { settledRef: { count: 0 } })
+        && (!s.isComplete() || verify(engine, s.labels()));
+      if (technique === 'match-cases') {
+        const example = s.edge.findIndex((v, e) => !!v && !state.edge[e]);
+        areaCases.push({ size: Number(choice), failure: viable ? undefined : failure.rule ?? 'conflict-edge',
+          cell: failure.cell, example: example < 0 ? undefined : example, value: s.edge[example] });
+      }
+      if (!viable) continue;
       if (!common) common = s.edge.slice();
       else {
         let any = false;
@@ -736,7 +812,7 @@ function regionCases(engine: Engine, state: State, deadline?: number): Deduction
     }
     const result: Deduction[] = [];
     if (common) for (let i = 0; i < g.edges; i++) if (common[i] && !state.edge[i]) {
-      result.push({ edge: i, value: common[i] as 1 | 2, tier: 6, technique });
+      result.push({ edge: i, value: common[i] as 1 | 2, tier: 6, technique, ...(areaCases.length ? { areaCases } : {}) });
     }
     return result;
   }

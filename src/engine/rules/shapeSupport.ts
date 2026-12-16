@@ -18,7 +18,7 @@ interface Tile {
  */
 export function shapeSupport(state: State, out: Deduction[], match: boolean): boolean {
   const g = state.grid;
-  if (g.activeCount > 128) return true;
+  if (g.activeCount > (match ? 196 : 128)) return true;
   const columns = Array<bigint>(g.cells).fill(0n);
   const byShape = new Map<ShapeKey, bigint>();
   const tiles: Tile[] = [];
@@ -120,7 +120,7 @@ export function reserveShapes(state: State, separate: (a: Comp, b: Comp) => bool
   return extend(0, new Set());
 }
 
-interface Mapping { to: Int32Array; from: Int32Array }
+interface Mapping { to: Int32Array; from: Int32Array; orientation: number }
 
 /** Every copy contains the largest known connected feature. If the feature
  * and another component together exceed the common area, they must overlap
@@ -205,7 +205,7 @@ function twinMappings(g: Grid): Mapping[] {
       for (let c = start; c < g.cells; c++) {
         if (g.active[c] && to[c] < 0 && from[c] < 0) continue orientation;
       }
-      result.push({ to, from });
+      result.push({ to, from, orientation: o });
     }
   }
   mappings.set(g, result);
@@ -215,7 +215,15 @@ function twinMappings(g: Grid): Mapping[] {
 /** x belongs to A iff T(x) belongs to B. Missing images fix colors.
  * Propagate these relations together with known walls/joins, including
  * disconnected pairs whose absolute colors are still interchangeable. */
-export function twinSupport(state: State, out: Deduction[]): boolean {
+export interface TwinTrace {
+  candidates: number;
+  survivors: number;
+  to?: Int32Array;
+  from?: Int32Array;
+  orientation?: number;
+}
+
+export function twinSupport(state: State, out: Deduction[], trace?: TwinTrace): boolean {
   const g = state.grid;
   if (g.cells > 256) return true;
   const possible = new Uint8Array(g.edges);
@@ -230,7 +238,9 @@ export function twinSupport(state: State, out: Deduction[]): boolean {
     queue.push(c);
     return true;
   };
-  mapping: for (const { to, from } of twinMappings(g)) {
+  const maps = twinMappings(g);
+  if (trace) trace.candidates = maps.length;
+  mapping: for (const { to, from, orientation } of maps) {
     color.fill(0);
     queue.length = 0;
     paint(g.active.indexOf(1), 1, -1);
@@ -256,6 +266,7 @@ export function twinSupport(state: State, out: Deduction[]): boolean {
       }
     }
     survivors++;
+    if (trace) Object.assign(trace, { survivors, to, from, orientation });
     for (let e = 0; e < g.edges; e++) {
       const a = g.edgeA[e], b = g.edgeB[e];
       possible[e] |= root[a] !== root[b] ? JOIN | WALL : color[a] === color[b] ? JOIN : WALL;

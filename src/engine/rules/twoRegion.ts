@@ -34,8 +34,8 @@ export function detectTwoRegionPair(clues: Clue[], grid: Grid): [number, number]
     }
   }
   const nums = clues.filter((c): c is Extract<Clue, { type: 'areaNumber' }> => c.type === 'areaNumber');
-  if (nums.length === 2 && nums[0].value !== nums[1].value && nums[0].value + nums[1].value === grid.activeCount) {
-    return [nums[0].cell, nums[1].cell];
+  for (const a of nums) for (const b of nums) {
+    if (a.value !== b.value && a.value + b.value === grid.activeCount) return [a.cell, b.cell];
   }
   return null;
 }
@@ -137,8 +137,23 @@ export class TwoRegionRule implements Rule {
   private parRoot: Int32Array = new Int32Array(0);
   private parDiff: Uint8Array = new Uint8Array(0);
 
-  constructor(diffSeed: [number, number] | null) {
+  private opposite: [number, number][] = [];
+  private towers = new Set<string>();
+
+  constructor(diffSeed: [number, number] | null, clues: Clue[] = []) {
     this.diffSeed = diffSeed;
+    let larger: number | undefined;
+    for (const c of clues) {
+      if (c.type === 'rose') for (const a of c.symbols) for (const b of c.symbols) {
+        if (a.cell < b.cell && a.symbol === b.symbol) this.opposite.push([a.cell, b.cell]);
+      }
+      if (c.type === 'inequality') {
+        const big = c.edge[c.larger], small = c.larger === 'a' ? c.edge.b : c.edge.a;
+        larger ??= big;
+        this.opposite.push([larger, small], [big, small]);
+      }
+      if (c.type === 'watchtower' && c.count === 2) this.towers.add(c.x + ',' + c.y);
+    }
   }
 
   private ensurePrepared(g: Grid): void {
@@ -202,6 +217,20 @@ export class TwoRegionRule implements Rule {
       diff[c] = 0;
     }
     if (this.diffSeed && !this.unite(this.diffSeed[0], this.diffSeed[1], 1)) return false;
+    for (const [a,b] of this.opposite) if (!this.unite(a,b,1)) return false;
+    // With only two regions, a distinct pair of exact areas names the
+    // regions. Every other copy of either number fixes a distant color.
+    if (this.diffSeed) {
+      const [a, b] = this.diffSeed;
+      const x = state.comp(a), y = state.comp(b);
+      for (const c of state.comps.values()) {
+        if (c.hi < x.lo || x.hi < c.lo) {
+          if (!this.unite(b, c.id, 0)) return false;
+        } else if (c.hi < y.lo || y.hi < c.lo) {
+          if (!this.unite(a, c.id, 0)) return false;
+        }
+      }
+    }
 
     for (let e = 0; e < g.edges; e++) {
       const v = state.edge[e];
@@ -213,12 +242,23 @@ export class TwoRegionRule implements Rule {
     const boundarySet = new Set<number>();
     let changed = true;
     let rounds = 0;
-    while (changed && rounds < 4) {
+    while (changed && rounds < 10) {
       changed = false;
       rounds++;
       // 1) Diagonal formula (2x2 A B / B A forbidden -> tier 2)
       for (let qi = 0; qi < this.quads.length; qi++) {
         const [nw, ne, sw, se] = this.quads[qi];
+        if (this.towers.size && this.towers.has(se % g.w + ',' + Math.floor(se / g.w))) {
+          // A two-dot tower forbids both a monochrome square and an
+          // alternating square. Equal diagonals force the other pair apart.
+          for (const [a,b,c,d] of [[nw,se,ne,sw], [ne,sw,nw,se]]) {
+            const [ra,pa] = this.find(a), [rb,pb] = this.find(b);
+            if (ra !== rb || pa !== pb) continue;
+            const [rc,pc] = this.find(c), [rd,pd] = this.find(d);
+            if (rc === rd && pc === pd) return false;
+            if (rc !== rd) { this.unite(c,d,1); changed = true; }
+          }
+        }
         // Cyclic order: nw, ne, se, sw
         const pairs: [number, number, number, number][] = [
           [nw, ne, se, sw],
@@ -245,6 +285,54 @@ export class TwoRegionRule implements Rule {
       }
       if (changed) continue;
 
+      // A required color must stay connected even when it has no path
+      // drawn yet. An articulation that separates two of its cells is forced.
+      const anchor = this.diffSeed?.[0] ?? this.opposite[0]?.[0];
+      if (anchor !== undefined) {
+        const r = this.find(anchor)[0];
+        const colors = new Int8Array(g.cells).fill(-1);
+        for (let c = 0; c < g.cells; c++) if (g.active[c]) {
+          const [rc, pc] = this.find(c);
+          if (rc === r) colors[c] = pc;
+        }
+        for (const col of [0, 1]) {
+          const start = colors.indexOf(col);
+          if (start < 0) continue;
+          const order = new Int32Array(g.cells), low = new Int32Array(g.cells);
+          let tick = 0, ok = true;
+          const assign = (c: number, rel: number) => {
+            if (colors[c] !== -1) return;
+            if (!this.unite(start, c, rel)) ok = false;
+            colors[c] = col ^ rel;
+            boundarySet.add(c);
+            changed = true;
+          };
+          const visit = (c: number, parent: number): boolean => {
+            order[c] = low[c] = ++tick;
+            let required = colors[c] === col;
+            for (let j = 0; j < g.adj[c].length; j++) {
+              const b = g.adj[c][j];
+              if (b === parent || colors[b] === 1-col || state.edge[g.adjEdge[c][j]] === WALL) continue;
+              if (order[b]) low[c] = Math.min(low[c], order[b]);
+              else {
+                if (visit(b,c)) {
+                  required = true;
+                  if (low[b] >= order[c]) assign(c, 0);
+                }
+                low[c] = Math.min(low[c], low[b]);
+              }
+            }
+            return required;
+          };
+          visit(start,-1);
+          for (let c = 0; c < g.cells; c++) if (g.active[c] && !order[c]) {
+            if (colors[c] === col) return false;
+            assign(c, 1);
+          }
+          if (!ok) return false;
+        }
+      }
+      if (changed) continue;
       // 2) Boundary formula per facial cycle (at most 2 color runs -> tier 3)
       for (let ci = 0; ci < this.cycles.length; ci++) {
         const cyc = this.cycles[ci];

@@ -113,7 +113,7 @@ export function buildRules(puzzle: Puzzle, grid: Grid): Rule[] {
   if (watchtowerRule) rules.push(watchtowerRule);
   const diff = ofType(puzzle.clues, 'difference');
   if (diff.length) rules.push(new DifferenceRule(diff, grid, hasSizeSep));
-  if (twoRegion) rules.push(new TwoRegionRule(detectTwoRegionPair(puzzle.clues, grid)));
+  if (twoRegion) rules.push(new TwoRegionRule(detectTwoRegionPair(puzzle.clues, grid), puzzle.clues));
 
   const baseRules = rules.slice();
   if (roseRule) roseRule.setConflictRules(baseRules);

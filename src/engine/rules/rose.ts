@@ -110,7 +110,7 @@ export class RoseRule implements Rule {
       }
     }
     if (this.k === 1 && !this.solitudeOwners(state, heldCache, out)) return false;
-    if (this.k >= 2 && !this.narrowExit(state, heldCache, out)) return false;
+    if (this.k >= 2 && !out.length && !this.narrowExit(state, heldCache, out)) return false;
     return true;
   }
 
@@ -230,6 +230,44 @@ export class RoseRule implements Rule {
     }
     if (candidates.length < 2) return true;
 
+    // A two-edge cut crosses every cycle zero or two times. Its edges must
+    // therefore occur in precisely the same fundamental cycles. Give each
+    // non-tree edge a tag and XOR it along the tree path between its ends
+    // (one bottom-up pass). Collisions only cost an extra bridge check.
+    const parent = new Int32Array(g.cells).fill(-1);
+    const tags = new Int32Array(g.edges);
+    const delta = new Int32Array(g.cells);
+    const order: number[] = [];
+    for (let root = 0; root < g.cells; root++) {
+      if (!g.active[root] || parent[root] !== -1) continue;
+      parent[root] = -2;
+      const start = order.length;
+      order.push(root);
+      for (let i = start; i < order.length; i++) {
+        const u = order[i];
+        for (const e of g.adjEdge[u]) {
+          if (state.edge[e] === WALL || e === parent[u]) continue;
+          const v = otherCell(g, e, u);
+          if (parent[v] === -1) {
+            parent[v] = e;
+            order.push(v);
+          } else if (u < v) {
+            tags[e] = Math.imul(e + 1, 0x9e3779b1);
+            delta[u] ^= tags[e];
+            delta[v] ^= tags[e];
+          }
+        }
+      }
+    }
+    for (let i = order.length - 1; i >= 0; i--) {
+      const u = order[i], e = parent[u];
+      if (e < 0) continue;
+      tags[e] = delta[u];
+      delta[otherCell(g, e, u)] ^= delta[u];
+    }
+    const last = new Map<number, number>();
+    for (let e = 0; e < g.edges; e++) if (state.edge[e] === UNKNOWN) last.set(tags[e], e);
+
     const disc = new Int32Array(g.cells);
     const low = new Int32Array(g.cells);
     const sub = new Int32Array(g.cells);
@@ -269,6 +307,7 @@ export class RoseRule implements Rule {
 
     for (let ci = 0; ci < candidates.length; ci++) {
       const e1 = candidates[ci];
+      if (last.get(tags[e1]) === e1) continue;
       // Run Tarjan bridge search from g.edgeA[e1] skipping edge e1 to detect small 2-edge cuts {e1, e2}.
       disc.fill(-1);
       let time = 0;

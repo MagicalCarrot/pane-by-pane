@@ -225,8 +225,9 @@ test('cross-rule walkthrough steps reproduce the reference edges without search 
   const file = 'public/presets/betaller.json';
   if (!fs.existsSync(file)) return t.skip('Optional Betaller pack absent');
   const levels: { id: string; puzzle: Puzzle; solution: number[] }[] = JSON.parse(fs.readFileSync(file, 'utf8')).levels;
-  for (const [id, tech] of [['0729', 'region-options'], ['0417', 'owner-quota'], ['0662', 'both-ways'],
-  ['1025', 'region-cases'], ['0372', 'match-cases'], ['0276', 'junction-cases']]) {
+  for (const [id, tech] of [['0729', 'region-options'], ['0417', 'owner-quota'], ['0662', 'bifurcation'],
+    ['0881g', 'both-ways'], ['0300', 'region-cases'], ['1025', 'cover-table'], ['0372', 'match-cases'],
+    ['0276', 'edge-links'], ['0276', 'junction-cases']]) {
     const level = levels.find(l => l.id.endsWith('/' + id))!;
     const trace = buildWalkthrough(level.puzzle);
     assert.ok(trace.solved && !trace.usedSearchFallback, id);

@@ -168,10 +168,21 @@ export class BoxyRule implements Rule {
   }
 
   /** Collect all valid bounding rectangles for `comp` if within MAX_RECTS; null if > MAX_RECTS. */
+  ownerRectangles(state: State, cell: number): number[][] | undefined {
+    const comp = state.comp(cell);
+    const rects = this.collectRects(state, comp, bbox(state.grid.w, comp.cells), 8000);
+    return rects?.map(({x0,x1,y0,y1}) => {
+      const cells: number[] = [];
+      for (let y=y0;y<=y1;y++) for (let x=x0;x<=x1;x++) cells.push(y*state.grid.w+x);
+      return cells;
+    });
+  }
+
   private collectRects(
     state: State,
     comp: Comp,
     b: ReturnType<typeof bbox>,
+    limit = MAX_RECTS,
   ): { x0: number; x1: number; y0: number; y1: number }[] | null {
     const g = state.grid;
     const h = b.y1 - b.y0 + 1;
@@ -183,7 +194,7 @@ export class BoxyRule implements Rule {
     const spans = (len: number, lo0: number, hi0: number, size: number) =>
       Math.max(0, Math.min(lo0, size - len) - Math.max(0, hi0 - len + 1) + 1);
     let combos = 0;
-    for (let rw = w; rw <= g.w && combos <= MAX_RECTS; rw++) {
+    for (let rw = w; rw <= g.w && combos <= limit; rw++) {
       const cx = spans(rw, b.x0, b.x1, g.w);
       if (!cx) continue;
       for (let rh = h; rh <= g.h; rh++) {
@@ -193,7 +204,7 @@ export class BoxyRule implements Rule {
         combos += cx * spans(rh, b.y0, b.y1, g.h);
       }
     }
-    if (combos > MAX_RECTS) return null;
+    if (combos > limit) return null;
     const rects: { x0: number; x1: number; y0: number; y1: number }[] = [];
     for (let x0 = b.x0; x0 >= 0; x0--) {
       for (let x1 = b.x1; x1 < g.w; x1++) {

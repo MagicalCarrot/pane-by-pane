@@ -131,7 +131,7 @@ export class FenceShapeRule implements Rule {
     return this.propagate(state, out);
   }
 
-  propagate(state: State, out: Deduction[]): boolean {
+  propagate(state: State, out: Deduction[], failure?: { cell?: number }): boolean {
     this.ensurePrepared(state.grid);
     const edge = state.edge;
     const compOf = state.compOf;
@@ -220,7 +220,10 @@ export class FenceShapeRule implements Rule {
         joinAll &= ~r & 15;
       }
 
-      if (valid === 0 || edgeOnlyValid === 0) return false;
+      if (valid === 0 || edgeOnlyValid === 0) {
+        if (failure) failure.cell = c.cell;
+        return false;
+      }
       for (let d = 0; d < 4; d++) {
         const e = es[d];
         if (e < 0 || edge[e] !== UNKNOWN) continue;
@@ -235,6 +238,17 @@ export class FenceShapeRule implements Rule {
       }
     }
     return true;
+  }
+
+  placementConflict(state: State, _base: Comp, cells: readonly number[], inside: Int32Array, stamp: number): boolean {
+    this.ensurePrepared(state.grid);
+    for (const c of this.prepared) {
+      if (inside[c.cell] !== stamp) continue;
+      const mask = (inside[c.n0] === stamp ? 0 : 1) | (inside[c.n1] === stamp ? 0 : 2) |
+        (inside[c.n2] === stamp ? 0 : 4) | (inside[c.n3] === stamp ? 0 : 8);
+      if (!c.rots.includes(mask)) return true;
+    }
+    return false;
   }
 
   check(grid: Grid, labels: Labels): boolean {
@@ -544,7 +558,7 @@ export class CompassRule implements Rule {
     return { rUp, rDown, rLeft, rRight };
   }
 
-  propagate(state: State, out: Deduction[]): boolean {
+  propagate(state: State, out: Deduction[], failure?: { cell?: number }): boolean {
     const g = state.grid;
     this.ensurePrepared(g);
     const w = g.w;
@@ -554,6 +568,7 @@ export class CompassRule implements Rule {
 
     for (let ci = 0; ci < this.prepared.length; ci++) {
       const c = this.prepared[ci];
+      if (failure) failure.cell = c.cell;
       let comp = compById[compOf[c.cell]]!;
       const cx = c.x;
       const cy = c.y;
