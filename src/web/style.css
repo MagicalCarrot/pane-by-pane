@@ -872,6 +872,10 @@ canvas#board.lit {
 }
 
 #credit {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px 20px;
   margin-top: auto;
   padding-top: 18px;
   border-top: 1px solid var(--line);

@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Settings** shows the fork maintainer alongside the original author, with separate GitHub profile and repository links for each.
 - **Connected outlines** (`region-options`) grow a region one joined block at a time. Area, wall, shape and Compass constraints prune candidates. Only complete lists can narrow the area or force common edges.
 - **Symbol ownership** (`owner-quota`) reserves cells for Solitude and single-symbol Rose regions. It checks reachability, Compass quotas and the area left after accounting for every other owner.
 - **Large Match templates** test whether congruent copies can cover each remaining cell. A successful coverage check leaves the shape possible. It does not prove the copies fit together.

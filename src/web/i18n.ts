@@ -112,6 +112,7 @@ const ko = {
   timerStopped: '타이머 정지됨',
   clickToResume: '클릭하여 재개',
   madeBy: '만든 사람',
+  forkBy: '포크 제작',
   // form / generator
   generator: '생성기',
   generatorTitle: '퍼즐 생성기',
@@ -405,6 +406,7 @@ const en: Messages = {
   timerStopped: 'Timer stopped',
   clickToResume: 'Click to resume',
   madeBy: 'Made by',
+  forkBy: 'Fork by',
   generator: 'Generator',
   generatorTitle: 'Puzzle Generator',
   trueRandom: 'True Random',

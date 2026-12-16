@@ -63,6 +63,7 @@ export const zh: Messages = {
   timerStopped: '计时已暂停',
   clickToResume: '点击继续',
   madeBy: '作者',
+  forkBy: '分支维护者',
   generator: '生成器',
   generatorTitle: '谜题生成器',
   trueRandom: '完全随机生成',
