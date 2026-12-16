@@ -5,6 +5,7 @@ import { WALL, type Comp, type State } from '../state.ts';
 import type { DeltaClue, GeminiClue, Labels, PolyominoClue, ShapeBankClue } from '../types.ts';
 import { JOIN, UNKNOWN } from '../state.ts';
 import type { Deduction, RegionSizes, Rule } from './rule.ts';
+import { featureSupport, reserveShapes, shapeSupport, twinSupport } from './shapeSupport.ts';
 
 /** Shape Bank: every region's free-polyomino shape is in the bank. */
 export class ShapeBankRule implements Rule {
@@ -539,22 +540,6 @@ function shapeParityDiff(k: ShapeKey): number {
   return d;
 }
 
-const gridParityCache = new WeakMap<Grid, number>();
-function boardParityDiff(g: Grid): number {
-  let d = gridParityCache.get(g);
-  if (d !== undefined) return d;
-  let bal = 0;
-  for (let c = 0; c < g.cells; c++) {
-    if (!g.active[c]) continue;
-    const x = c % g.w;
-    const y = (c - x) / g.w;
-    bal += (x + y) & 1 ? -1 : 1;
-  }
-  d = Math.abs(bal);
-  gridParityCache.set(g, d);
-  return d;
-}
-
 /**
  * Match: every region has the same shape, so every region has the same area.
  * Enforces divisor bounds (`match-divisor`), checkerboard parity quota
@@ -590,6 +575,21 @@ function shapeSpan(k: ShapeKey): readonly [number, number] {
 
 export class MatchRule implements Rule {
   readonly kind = 'match';
+  private readonly count?: number;
+  constructor(count?: number) {
+    this.count = count;
+  }
+
+  refine(state: State, out: Deduction[]): boolean {
+    if (this.exactSize && this.exactSize * 2 === state.grid.activeCount) {
+      if (!twinSupport(state, out)) return false;
+      if (out.length) return true;
+    } else if (this.exactSize && this.exactSize > 6 && !this.cachedSingle) {
+      if (!featureSupport(state, out, this.exactSize)) return false;
+      if (out.length) return true;
+    }
+    return shapeSupport(state, out, true);
+  }
   private exactSize: number | null = null;
   private cachedOwner = -1;
   private cachedVersion = -1;
@@ -609,9 +609,9 @@ export class MatchRule implements Rule {
   propagate(state: State): boolean {
     const g = state.grid;
     const total = g.activeCount;
-    const bDiff = boardParityDiff(g);
-    let lo = 1;
-    let hi = total;
+    if (this.count !== undefined && (!this.count || total % this.count)) return false;
+    let lo = this.count ? total / this.count : 1;
+    let hi = this.count ? lo : total;
     let reqMinDim = 1;
     let reqMaxDim = 1;
     let commonShapes: Set<ShapeKey> | null = null;
@@ -659,6 +659,7 @@ export class MatchRule implements Rule {
 
     // Compute GCD of all maximal non-WALL pockets: universal Match size must divide every pocket.
     let pocketGcd = total;
+    const pockets: [number, number][] = [];
     if (pocketGcd > 1) {
       const seen = new Uint8Array(g.cells);
       const q: number[] = [];
@@ -667,8 +668,10 @@ export class MatchRule implements Rule {
         seen[s] = 1;
         q.length = 0;
         q.push(s);
+        let balance = 0;
         for (let head = 0; head < q.length; head++) {
           const c = q[head];
+          balance += ((c % g.w + Math.floor(c / g.w)) & 1) ? -1 : 1;
           const es = g.adjEdge[c];
           for (let j = 0; j < es.length; j++) {
             const e = es[j];
@@ -678,6 +681,7 @@ export class MatchRule implements Rule {
           }
         }
         pocketGcd = gcdInt(pocketGcd, q.length);
+        pockets.push([q.length, Math.abs(balance)]);
       }
     }
 
@@ -686,6 +690,17 @@ export class MatchRule implements Rule {
     while (lo <= hi && pocketGcd % hi !== 0) hi--;
     if (lo > hi) return false;
 
+    // Each copy contributes +d or -d black-minus-white cells. The number
+    // of positive copies in every isolated pocket must be integral.
+    const fitsParity = (k: ShapeKey) => {
+      const d = shapeParityDiff(k);
+      const area = shapeSize(k);
+      for (const [size, imbalance] of pockets) {
+        const copies = size / area;
+        if (imbalance > copies * d || (d && (imbalance + copies * d) % (2 * d))) return false;
+      }
+      return true;
+    };
     if (commonShapes !== null) {
       for (const k of [...commonShapes]) {
         const sz = shapeSize(k);
@@ -697,7 +712,7 @@ export class MatchRule implements Rule {
           pocketGcd % sz !== 0 ||
           bw < reqMinDim ||
           bh < reqMaxDim ||
-          (total / sz) * shapeParityDiff(k) < bDiff
+          !fitsParity(k)
         ) {
           commonShapes.delete(k);
         }
@@ -717,19 +732,15 @@ export class MatchRule implements Rule {
 
     this.exactSize = lo === hi ? lo : null;
 
-    if (commonShapes === null && this.exactSize !== null && this.exactSize <= 6) {
-      const parityRatio = total / this.exactSize;
-      commonShapes = new Set(
-        allPolyominoes(this.exactSize).filter((k) => {
+    if (commonShapes === null && hi <= 6) {
+      commonShapes = new Set();
+      for (let n = lo; n <= hi; n++) {
+        if (pocketGcd % n) continue;
+        for (const k of allPolyominoes(n)) {
           const [bw, bh] = shapeSpan(k);
-          return (
-            !commonNot.has(k) &&
-            bw >= reqMinDim &&
-            bh >= reqMaxDim &&
-            parityRatio * shapeParityDiff(k) >= bDiff
-          );
-        }),
-      );
+          if (!commonNot.has(k) && bw >= reqMinDim && bh >= reqMaxDim && fitsParity(k)) commonShapes.add(k);
+        }
+      }
       if (commonShapes.size === 0) return false;
     }
 
@@ -834,6 +845,56 @@ export class MismatchRule implements Rule {
     }
     if (m > 8) return Infinity;
     return allPolyominoes(m).length;
+  }
+
+  refine(state: State, out: Deduction[]): boolean {
+    const v = state.version;
+    const {pocketOf, sizes, minLos, inner} = this.pockets(state);
+    const maxHis = sizes.map(() => 0);
+    const pinned = new Map<ShapeKey, number>();
+    for (const c of state.comps.values()) {
+      const pk = pocketOf[c.cells[0]];
+      maxHis[pk] = Math.max(maxHis[pk], c.hi);
+      if (c.shapes?.size === 1) for (const k of c.shapes) pinned.set(k, pk);
+      // Materialize only small, complete inventories. The core then checks
+      // the actual runs, corners and blocks against each legal orientation.
+      const hi = Math.min(sizes[pk], c.hi);
+      if (!c.shapes && hi <= 5) {
+        const allowed: ShapeKey[] = [];
+        for (let n = Math.max(c.cells.length, c.lo); n <= hi; n++) {
+          for (const k of allPolyominoes(n)) {
+            if (this.rectangles && !isRectangleKey(k) || this.nonBoxy && isRectangleKey(k)) continue;
+            allowed.push(k);
+          }
+        }
+        if (!state.restrictShapes(c, allowed)) return false;
+      }
+    }
+    for (let pk = 0; pk < sizes.length; pk++) {
+      const area = sizes[pk];
+      if (!inner[pk].length || area > 160) continue;
+      const taken = new Map<number, number>();
+      for (const [k, owner] of pinned) {
+        if (owner === pk) continue;
+        const n = shapeSize(k);
+        taken.set(n, (taken.get(n) ?? 0) + 1);
+      }
+      // Bounded subset sum by shape multiplicity. Counts are upper bounds:
+      // an unknown inventory permits unlimited copies, never zero copies.
+      let sums = 1n;
+      const bit = 1n << BigInt(area);
+      const hi = Math.min(area - 1, maxHis[pk]);
+      for (let n = minLos[pk]; n <= hi && !(sums & bit); n++) {
+        const copies = Math.min(Math.floor(area / n), this.inventory(n) - (taken.get(n) ?? 0));
+        for (let i = 0; i < copies; i++) sums |= sums << BigInt(n);
+      }
+      if (!(sums & bit)) {
+        for (const e of inner[pk]) out.push({edge:e, value:JOIN, technique:'mismatch-partition', tier:3});
+      }
+    }
+    if (out.length || v !== state.version) return true;
+    if (!reserveShapes(state, (a,b) => pocketOf[a.cells[0]] !== pocketOf[b.cells[0]] || this.hasConflict(state,a,b))) return false;
+    return state.version !== v || shapeSupport(state, out, false);
   }
 
   init(): boolean {

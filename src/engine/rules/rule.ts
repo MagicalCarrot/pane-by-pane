@@ -10,6 +10,7 @@ import type { Labels } from '../types.ts';
  * first, so the recorded max tier reflects what a careful human would need.
  */
 export interface Deduction {
+  pivot?: number;
   edge: number;
   value: EdgeValue;
   technique: string;
@@ -27,6 +28,9 @@ export interface Rule {
    * Return false on contradiction. Must not set edges directly.
    */
   propagate(state: State, out: Deduction[]): boolean;
+
+  /** More expensive deductions after ordinary propagation reaches a fixed point. */
+  refine?(state: State, out: Deduction[]): boolean;
 
   /** Would joining A and B (they touch across an UNKNOWN edge) break this rule? */
   mergeConflict?(state: State, A: Comp, B: Comp): boolean;

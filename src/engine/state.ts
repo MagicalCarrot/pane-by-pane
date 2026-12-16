@@ -34,6 +34,8 @@ export interface Comp {
   hi: number;
   shapes: Set<ShapeKey> | null;
   notShapes: Set<ShapeKey>;
+  /** Additional non-contiguous area restrictions, intersected with lo..hi. */
+  areaMask?: bigint;
   /**
    * Cache of still-viable final-region placements (core.ts). Placements only
    * ever become invalid as the state is refined, so each round filters the
@@ -148,6 +150,7 @@ export class State {
       hi: cur.hi,
       shapes: cur.shapes,
       notShapes: cur.notShapes,
+      areaMask: cur.areaMask,
       plc: cur.plc,
       closedChecked: cur.closedChecked,
       shapeKey: cur.shapeKey,
@@ -240,6 +243,17 @@ export class State {
   }
 
   // -- monotone fact narrowing ---------------------------------------------
+
+  restrictAreas(c: Comp, allowed: bigint): boolean {
+    const current = this.compById[c.id]!;
+    const mask = allowed & (current.areaMask ?? allowed);
+    if (!mask) return false;
+    if (mask !== current.areaMask) {
+      this.own(current).areaMask = mask;
+      this.version++;
+    }
+    return this.narrow(c, (mask & -mask).toString(2).length - 1, mask.toString(2).length - 1);
+  }
 
   /** Narrow area bounds. Returns false on contradiction. */
   narrow(c: Comp, lo: number, hi: number): boolean {
@@ -354,6 +368,11 @@ export class State {
     const hi = A.hi < B.hi ? A.hi : B.hi;
     if (lo > hi) return true;
     if (A.cells.length + B.cells.length > hi) return true;
+    if (A.areaMask !== undefined || B.areaMask !== undefined) {
+      const min = Math.max(lo, A.cells.length + B.cells.length);
+      const common = (A.areaMask ?? -1n) & (B.areaMask ?? -1n);
+      if (!(common & ((1n << BigInt(hi + 1)) - (1n << BigInt(min))))) return true;
+    }
     // Two 1-cell components joined by a known UNKNOWN edge share at most 1 edge on a grid,
     // so they cannot also have a WALL edge between them.
     if (!(knownOpenEdge && A.cells.length === 1 && B.cells.length === 1) && this.wallBetween(A, B)) return true;
@@ -396,6 +415,7 @@ export class State {
     A = this.own(A);
     // Merge facts.
     if (!this.narrow(A, B.lo, B.hi)) return false;
+    if (B.areaMask !== undefined && !this.restrictAreas(A, B.areaMask)) return false;
     if (B.notShapes.size > 0) {
       let needCopy = false;
       for (const k of B.notShapes) {

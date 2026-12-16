@@ -73,7 +73,11 @@ export function buildRules(puzzle: Puzzle, grid: Grid): Rule[] {
   if (nonBoxy) rules.push(new NonBoxyRule());
   if (ineq.length) rules.push(new InequalityRule(ineq, grid));
   if (hasMingle) rules.push(new MingleRule());
-  if (match) rules.push(new MatchRule());
+  if (match) {
+    const owners = roseRule ?? solitudeRule;
+    const count = owners ? owners.symbolOf.reduce((n, symbol) => n + Number(symbol === 0), 0) : undefined;
+    rules.push(new MatchRule(count));
+  }
   const mismatchRule = mismatch ? new MismatchRule(boxy, nonBoxy) : null;
   if (mismatchRule) rules.push(mismatchRule);
   const fences = ofType(puzzle.clues, 'fenceShape');

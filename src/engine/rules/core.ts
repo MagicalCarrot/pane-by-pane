@@ -531,6 +531,7 @@ export class CoreRule implements Rule {
       }
 
       let mustGrow = size < comp.lo;
+      if (!mustGrow && comp.notShapes.size && comp.notShapes.has(state.shapeOf(comp))) mustGrow = true;
       if (!mustGrow && comp.shapes !== null) {
         let sameSize = false;
         for (const k of comp.shapes) if (shapeSize(k) === size) { sameSize = true; break; }

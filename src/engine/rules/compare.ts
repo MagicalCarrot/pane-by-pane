@@ -1,7 +1,7 @@
 import type { Grid } from '../grid.ts';
 import { edgeBetween } from '../grid.ts';
 import { shapeSize } from '../shape.ts';
-import { UNKNOWN, WALL, type Comp, type State } from '../state.ts';
+import { JOIN, UNKNOWN, WALL, type Comp, type State } from '../state.ts';
 import type { DifferenceClue, InequalityClue, Labels } from '../types.ts';
 import type { Deduction, Rule } from './rule.ts';
 
@@ -176,6 +176,13 @@ export class InequalityRule implements Rule {
   }
 }
 
+interface Chains {
+  parRoot: Map<number, number>;
+  parDiff: Map<number, number>;
+  offRoot: Map<number, number>;
+  offVal: Map<number, number>;
+}
+
 export class DifferenceRule implements Rule {
   readonly kind = 'difference';
   private marks: [number, number][];
@@ -223,13 +230,19 @@ export class DifferenceRule implements Rule {
     return { ok: state.narrow(A, newLo, newHi), lock };
   }
 
-  /** Build parity & signed-offset classes for current state. Returns null on contradiction. */
-  private analyzeChains(state: State): {
-    parRoot: Map<number, number>;
-    parDiff: Map<number, number>;
-    offRoot: Map<number, number>;
-    offVal: Map<number, number>;
-  } | null {
+  private cache?: {owner: number; version: number; unknown: number; chains: Chains | null};
+
+  private analyzeChains(state: State): Chains | null {
+    const {ownerId: owner, version, unknownCount: unknown} = state;
+    const cache = this.cache;
+    if (cache && cache.owner === owner && cache.version === version && cache.unknown === unknown) return cache.chains;
+    const chains = this.buildChains(state);
+    this.cache = {owner, version, unknown, chains};
+    return chains;
+  }
+
+  /** A join can change the marker graph without changing any size bounds. */
+  private buildChains(state: State): Chains | null {
     const g = state.grid;
     const compOf = state.compOf;
     const compById = state.compById;
@@ -449,6 +462,114 @@ export class DifferenceRule implements Rule {
     return true;
   }
 
+  /** Intersect possible signed sums along all paths out of each marked
+   * component. Every path must agree, even if no single sign is known.
+   * Clipping to +/- board area is safe for differences of two areas. */
+  refine(state: State, out: Deduction[]): boolean {
+    const g = state.grid;
+    const n = g.activeCount;
+    if (n > 256) return true;
+    const links = new Map<number, [number, bigint][]>();
+    const add = (a: number, b: number, d: number) => {
+      let list = links.get(a);
+      if (!list) links.set(a, list = []);
+      list.push([b, BigInt(d)]);
+    };
+    for (const [e, d] of this.marks) {
+      const a = state.compOf[g.edgeA[e]], b = state.compOf[g.edgeB[e]];
+      add(a, b, d);
+      add(b, a, d);
+    }
+    const zero = 1n << BigInt(n);
+    const full = (1n << BigInt(2 * n + 1)) - 1n;
+    const domain = (c: Comp) => (c.areaMask ?? -1n) & ((1n << BigInt(c.hi + 1)) - (1n << BigInt(c.lo)));
+    const sealed = (c: Comp) => c.closedChecked ? c.cells.length : 0;
+    let unsealed = n;
+    for (const c of state.comps.values()) unsealed -= sealed(c);
+    let budget = 3000;
+    for (const id of links.keys()) {
+      const offsets = new Map<number, bigint>([[id, zero]]);
+      const queue = [id];
+      for (let i = 0; i < queue.length; i++) {
+        const a = queue[i];
+        const mask = offsets.get(a)!;
+        for (const [b, d] of links.get(a)!) {
+          if (--budget < 0) return true;
+          const before = offsets.get(b) ?? full;
+          const after = before & ((mask << d) | (mask >> d));
+          if (!after) return false;
+          if (after !== before) {
+            offsets.set(b, after);
+            queue.push(b);
+          }
+        }
+      }
+      const root = state.compById[id]!;
+      const original = domain(root);
+      let possible = original;
+      for (const [other, delta] of offsets) {
+        if (other === id) continue;
+        const target = state.compById[other]!;
+        const sizes = domain(target);
+        let supported = 0n;
+        // If the regions are distinct, their total area must fit even
+        // after reserving cells already sealed in other regions.
+        const distinct = !(delta & zero) || state.wallBetween(root, target);
+        const available = unsealed + sealed(root) + sealed(target);
+        for (let bits = delta; bits; bits &= bits - 1n) {
+          const d = (bits & -bits).toString(2).length - 1 - n;
+          const max = distinct ? Math.floor((available - d) / 2) : n;
+          if (max >= 1) supported |= (sizes >> BigInt(d)) & ((1n << BigInt(max + 1)) - 1n);
+        }
+        possible &= supported;
+        if (!possible) return false;
+      }
+      if (possible !== original && !state.restrictAreas(root, possible)) return false;
+      for (const e of state.openEdges(root)) {
+        const other = state.compOf[g.edgeA[e]] === id ? state.compOf[g.edgeB[e]] : state.compOf[g.edgeA[e]];
+        const delta = offsets.get(other);
+        if (delta !== undefined && !(delta & zero)) {
+          out.push({edge:e, value:WALL, technique:'difference-path', tier:3});
+        }
+      }
+      // A final area s needs at least s connected cells that still admit s.
+      // Limit work by skipping large domains, never by truncating them.
+      if (root.hi > 16 || state.isClosed(root)) continue;
+      let viable = 0n;
+      let required: Set<number> | undefined;
+      for (let bits = possible; bits; bits &= bits - 1n) {
+        const bit = bits & -bits;
+        const size = bit.toString(2).length - 1;
+        const reached = new Set([id]);
+        let count = root.cells.length;
+        for (const visited of reached) {
+          if (count > size) break;
+          for (const cell of state.compById[visited]!.cells) {
+            for (let j = 0; j < g.adj[cell].length; j++) {
+              if (state.edge[g.adjEdge[cell][j]] !== UNKNOWN) continue;
+              const c = state.comp(g.adj[cell][j]);
+              if (reached.has(c.id) || !(domain(c) & bit) || state.mergeConflict(root, c)) continue;
+              reached.add(c.id);
+              count += c.cells.length;
+            }
+          }
+        }
+        if (count < size) continue;
+        viable |= bit;
+        if (count > size) required = new Set();
+        else if (!required) required = reached;
+        else for (const c of required) if (!reached.has(c)) required.delete(c);
+      }
+      if (viable !== possible && !state.restrictAreas(root, viable)) return false;
+      if (required?.size) for (const e of state.openEdges(root)) {
+        if (required.has(state.compOf[g.edgeA[e]]) && required.has(state.compOf[g.edgeB[e]])) {
+          out.push({edge:e, value:JOIN, technique:'difference-reach', tier:3});
+        }
+      }
+    }
+    return true;
+  }
+
   /**
    * difference-domain (tier 2): discrete AC-3 size-set propagation across
    * difference marks and SizeSeparation borders (`dom[id]` bitmask over sizes).
@@ -473,6 +594,8 @@ export class DifferenceRule implements Rule {
       } else {
         m = ((1n << BigInt(comp.hi - comp.lo + 1)) - 1n) << BigInt(comp.lo);
       }
+      m &= comp.areaMask ?? -1n;
+      m &= (-1n << BigInt(comp.cells.length));
       if (m === 0n) return false;
       dom.set(comp.id, m);
       baseMask.set(comp.id, m);
@@ -492,16 +615,19 @@ export class DifferenceRule implements Rule {
         const dA = dom.get(aId)!;
         const dB = dom.get(bId)!;
         if (n === 0) {
-          const both = dA & dB;
+          const both = dA & dB & ((1n << BigInt(Math.floor(g.activeCount / 2) + 1)) - 1n);
           if (both === 0n) return false;
           if (both !== dA) { dom.set(aId, both); changed = true; }
           if (both !== dB) { dom.set(bId, both); changed = true; }
         } else {
           const shift = BigInt(n);
-          const nA = dA & (((dB << shift) | (dB >> shift)) & baseMask.get(aId)!);
+          // The marked regions must be distinct: 2 * smaller + n fits the board.
+          if (n + 2 > g.activeCount) return false;
+          const small = (1n << BigInt(Math.floor((g.activeCount - n) / 2) + 1)) - 1n;
+          const nA = dA & (((dB & small) << shift) | ((dB >> shift) & small));
           if (nA === 0n) return false;
           if (nA !== dA) { dom.set(aId, nA); changed = true; }
-          const nB = dB & (((nA << shift) | (nA >> shift)) & baseMask.get(bId)!);
+          const nB = dB & (((nA & small) << shift) | ((nA >> shift) & small));
           if (nB === 0n) return false;
           if (nB !== dB) { dom.set(bId, nB); changed = true; }
         }
@@ -530,9 +656,10 @@ export class DifferenceRule implements Rule {
     for (let i = 0; i < ids.length; i++) {
       const comp = compById[ids[i]]!;
       const m = dom.get(comp.id)!;
-      if (m === baseMask.get(comp.id)!) continue;
+      if (m === baseMask.get(comp.id) && comp.areaMask === undefined && comp.cells.length <= comp.lo) continue;
       const minB = (m & -m).toString(2).length - 1;
       const maxB = m.toString(2).length - 1;
+      if (m !== baseMask.get(comp.id) && !state.restrictAreas(comp, m)) return false;
       if (!state.narrow(comp, minB, maxB)) return false;
       const updated = compById[comp.id]!;
       if (updated.shapes) {
@@ -569,6 +696,8 @@ export class DifferenceRule implements Rule {
     const compOf = state.compOf;
     const compById = state.compById;
     for (let ci = 0; ci < size; ci++) {
+      const mask = compById[compOf[cells[ci]]]!.areaMask;
+      if (mask !== undefined && !(mask & (1n << BigInt(size)))) return true;
       const list = this.marksAtCell[cells[ci]];
       for (let mi = 0; mi < list.length; mi++) {
         const otherCellIdx = list[mi][0];

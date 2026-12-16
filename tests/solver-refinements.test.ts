@@ -1,0 +1,240 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createEngine, initialState, propagate, verify } from '../src/engine/engine.ts';
+import { edgeBetween } from '../src/engine/grid.ts';
+import { allDeductions, solveLogically } from '../src/engine/logical.ts';
+import fs from 'node:fs';
+import { featureSupport, reserveShapes, twinSupport } from '../src/engine/rules/shapeSupport.ts';
+import type { Deduction } from '../src/engine/rules/rule.ts';
+import { allPolyominoes, shapeFromName } from '../src/engine/shape.ts';
+import { JOIN, WALL, State } from '../src/engine/state.ts';
+import type { Clue, Puzzle } from '../src/engine/types.ts';
+import { buildWalkthrough } from '../src/engine/walkthrough.ts';
+
+const diff = (a: number, b: number, value: number): Clue => ({ type: 'difference', edge: { a, b }, value });
+
+test('Hall triples and quadruples reserve shapes only for provably separate regions', () => {
+  for (const n of [3, 4]) {
+    const keys = allPolyominoes(4);
+    const state = new State(createEngine({ width: 5, height: 4, clues: [] }).grid);
+    for (let i = 0; i < n; i++) state.restrictShapes(state.comp(i), [keys[i], keys[(i + 1) % n]]);
+    const branch = state.clone();
+    assert.ok(reserveShapes(branch, () => true));
+    assert.deepEqual([...branch.comp(n).notShapes].sort(), keys.slice(0, n).sort());
+    assert.ok(reserveShapes(state, (a, b) => a.id > 1 || b.id > 1));
+    assert.equal(state.comp(n).notShapes.size, 0);
+  }
+});
+
+test('Mismatch cannot split a four-cell pocket into two distinct dominoes', () => {
+  const eng = createEngine({ width: 4, height: 1, clues: [{ type: 'mismatch' }, { type: 'range', min: 2 }] });
+  const s = initialState(eng, { propagate: false })!;
+  const out: Deduction[] = [];
+  assert.ok(eng.rules.find(r => r.kind === 'mismatch')!.refine!(s, out));
+  assert.equal(out.filter(d => d.technique === 'mismatch-partition' && d.value === JOIN).length, 3);
+  const ambiguous = solveLogically({ width: 5, height: 1, clues: [{ type: 'mismatch' }, { type: 'range', min: 2 }] });
+  assert.equal(ambiguous.solved, false);
+  assert.equal(ambiguous.broken, false);
+});
+
+test('Match uses symbol counts, rejects impossible counts, and respects pocket colors', () => {
+  const match: Clue = { type: 'match' };
+  const rose: Clue = { type: 'rose', symbolCount: 1, symbols: [{ cell: 0, symbol: 0 }, { cell: 2, symbol: 0 }] };
+  const s = initialState(createEngine({ width: 4, height: 3, clues: [match, rose] }))!;
+  assert.equal(s.comp(1).lo, 6);
+  assert.equal(s.comp(1).hi, 6);
+  assert.equal(initialState(createEngine({ width: 3, height: 3, clues: [match, rose] })), null);
+  const solitude = initialState(createEngine({
+    width: 4, height: 3, clues: [match, { type: 'solitude' },
+      { type: 'compass', cell: 0, left: 0, right: -1, up: 0, down: -1 },
+      { type: 'compass', cell: 2, left: -1, right: -1, up: 0, down: -1 }]
+  }))!;
+  assert.equal(solitude.comp(0).hi, 6);
+  // Two 2x2 pockets are both balanced. Each needs one balanced tetromino.
+  const eng = createEngine({ width: 4, height: 2, walls: [{ a: 1, b: 2 }, { a: 5, b: 6 }], clues: [match, { type: 'range', min: 4, max: 4 }] });
+  const start = initialState(eng, { propagate: false })!;
+  assert.ok(eng.rules.find(r => r.kind === 'match')!.propagate(start, []));
+  assert.equal(start.comp(0).shapes!.has(shapeFromName('T4')), false);
+  assert.ok(start.comp(0).shapes!.has(shapeFromName('O4')));
+});
+
+test('large congruent halves and finite shape coverage produce replayable direct steps', () => {
+  const cases: [Puzzle, string][] = [
+    [{
+      width: 5, height: 4, holes: [3, 4], clues: [{ type: 'match' }, {
+        type: 'rose', symbolCount: 1,
+        symbols: [{ cell: 11, symbol: 0 }, { cell: 13, symbol: 0 }]
+      }]
+    }, 'match-twins'],
+    [{
+      width: 8, height: 8, holes: [0, 1, 6, 7, 8, 15, 19, 20, 48, 55, 56, 57, 58, 61, 62, 63], walls: [{ a: 10, b: 11 }, { a: 2, b: 10 }],
+      clues: [{ type: 'match' }, { type: 'range', min: 4, max: 4 }]
+    }, 'match-cover'],
+    [{
+      width: 6, height: 5, holes: [0, 5, 11, 12, 17, 18, 24, 25, 27, 29],
+      clues: [{ type: 'mismatch' }, { type: 'range', min: 4, max: 4 }]
+    }, 'mismatch-cover'],
+  ];
+  for (const [p, tech] of cases) {
+    const r = solveLogically(p, { allowBifurcation: false, allowLookahead: false });
+    assert.ok(r.solved && r.labels && verify(createEngine(p), r.labels));
+    assert.ok(r.techniques[tech]);
+    const trace = buildWalkthrough(p);
+    assert.ok(trace.solved && !trace.usedSearchFallback && trace.steps.some(s => s.technique === tech && s.lessonId));
+  }
+  const empty: Deduction[] = [];
+  assert.ok(twinSupport(new State(createEngine({ width: 2, height: 2, clues: [] }).grid), empty));
+  assert.equal(empty.length, 0);
+});
+
+test('a six-cell run transfers to a second partial heptomino only when overlap is necessary', () => {
+  const eng = createEngine({ width: 7, height: 3, clues: [{ type: 'match' }, { type: 'range', min: 7, max: 7 }] });
+  const s = initialState(eng, { propagate: false })!;
+  for (let i = 0; i < 5; i++) assert.ok(s.setEdge(edgeBetween(eng.grid, i, i + 1), JOIN));
+  const out: Deduction[] = [];
+  assert.ok(featureSupport(s, out, 7));
+  assert.equal(out.length, 0);
+  assert.ok(s.setEdge(edgeBetween(eng.grid, 14, 15), JOIN));
+  assert.ok(featureSupport(s, out, 7));
+  assert.ok(out.some(d => d.edge === edgeBetween(eng.grid, 15, 16) && d.value === JOIN));
+});
+
+test('non-contiguous area facts survive a merge and respect branch isolation', () => {
+  const state = new State(createEngine({ width: 4, height: 3, clues: [] }).grid);
+  assert.ok(state.restrictAreas(state.comp(0), 0b100100n)); // {2,5}
+  const branch = state.clone();
+  assert.ok(branch.restrictAreas(branch.comp(1), 0b101000n)); // {3,5}
+  assert.ok(branch.setEdge(edgeBetween(state.grid, 0, 1), JOIN));
+  assert.equal(branch.comp(0).areaMask, 1n << 5n);
+  assert.equal(state.comp(0).areaMask, 0b100100n);
+  assert.equal(state.comp(1).areaMask, undefined);
+  assert.ok(state.restrictAreas(state.comp(1), 1n << 3n));
+  assert.ok(state.mergeConflict(state.comp(0), state.comp(1)));
+});
+
+test('signed paths force separation, while inconsistent cycles are impossible', () => {
+  const eng = createEngine({ width: 4, height: 4, clues: [diff(0, 1, 1), diff(1, 5, 1), diff(5, 4, 4)] });
+  const s = initialState(eng, { propagate: false })!;
+  const out: Deduction[] = [];
+  const rule = eng.rules.find(r => r.kind === 'difference')!;
+  assert.ok(rule.refine!(s, out));
+  assert.ok(out.some(d => d.technique === 'difference-path' && d.edge === edgeBetween(eng.grid, 0, 4) && d.value === WALL));
+  const impossible = createEngine({ width: 4, height: 4, clues: [...eng.puzzle.clues, diff(4, 0, 0)] });
+  assert.equal(initialState(impossible), null);
+});
+
+test('Difference counts connected area support without discarding a flexible exit', () => {
+  const eng = createEngine({ width: 3, height: 2, walls: [{ a: 4, b: 5 }], clues: [diff(0, 1, 0)] });
+  const s = initialState(eng, { propagate: false })!;
+  const rule = eng.rules.find(r => r.kind === 'difference')!;
+  assert.ok(s.restrictAreas(s.comp(0), 0b1100n));
+  assert.ok(s.restrictAreas(s.comp(4), 0b1010n));
+  assert.ok(s.restrictAreas(s.comp(5), 0b1010n));
+  const out: Deduction[] = [];
+  assert.ok(rule.refine!(s, out));
+  assert.ok(out.some(d => d.technique === 'difference-reach' && d.edge === edgeBetween(eng.grid, 0, 3) && d.value === JOIN));
+  assert.ok(!out.some(d => d.edge === edgeBetween(eng.grid, 3, 4)));
+  assert.ok(verify(eng, Int32Array.from([0, 1, 1, 0, 2, 3])));
+  assert.ok(verify(eng, Int32Array.from([0, 1, 1, 0, 0, 1])));
+});
+
+test('Difference cache tracks clone ownership and joins that leave bounds unchanged', () => {
+  const eng = createEngine({ width: 3, height: 2, clues: [diff(0, 1, 1), diff(3, 4, 0)] });
+  const s = initialState(eng, { propagate: false })!;
+  const rule = eng.rules.find(r => r.kind === 'difference')!;
+  const other = s.clone();
+  assert.equal(rule.mergeConflict!(s, s.comp(1), s.comp(4)), false);
+  const v = s.version;
+  assert.ok(s.setEdge(edgeBetween(eng.grid, 0, 3), JOIN));
+  assert.equal(s.version, v);
+  assert.equal(rule.mergeConflict!(s, s.comp(1), s.comp(4)), true);
+  assert.ok(other.setEdge(edgeBetween(eng.grid, 2, 5), JOIN));
+  assert.equal(rule.mergeConflict!(other, other.comp(1), other.comp(4)), false);
+});
+
+// Generate each set partition directly, independently of the solver's DFS
+// and propagation. For each valid completion, try every subset of its marks.
+test('all partial edge patterns retain every valid completion on 3x2 boards', () => {
+  const variants: Clue[][] = [
+    [{ type: 'match' }], [{ type: 'match' }, { type: 'range', min: 3, max: 3 }],
+    [{ type: 'mismatch' }], [{ type: 'mismatch' }, { type: 'boxy' }],
+    [diff(0, 1, 0)], [diff(0, 1, 1)], [diff(0, 1, 2)], [diff(0, 1, 0), diff(1, 4, 1)],
+    [diff(0, 1, 1), { type: 'sizeSeparation' }], [diff(0, 1, 1), { type: 'mismatch' }],
+    [{ type: 'compass', cell: 1, up: 0, down: 1, left: -1, right: -1 }],
+    [{ type: 'solitude' }, { type: 'compass', cell: 0, up: 0, down: -1, left: 0, right: 1 },
+    { type: 'compass', cell: 5, up: -1, down: 0, left: 1, right: 0 }],
+    [{ type: 'rose', symbolCount: 1, symbols: [{ cell: 0, symbol: 0 }, { cell: 5, symbol: 0 }] }],
+    [{ type: 'sizeSeparation' }, { type: 'areaNumber', cell: 0, value: 3 }],
+    [{ type: 'watchtower', x: 1, y: 1, count: 3 }],
+    [{ type: 'gemini', edge: { a: 0, b: 1 } }],
+    [{ type: 'loopy' }], [{ type: 'palisade', cell: 0, sides: 9 }],
+  ];
+  for (const clues of variants) {
+    const eng = createEngine({ width: 3, height: 2, clues });
+    const g = eng.grid;
+    const labels = new Int32Array(g.cells);
+    let valid = 0;
+    function enumerate(cell: number, highest: number) {
+      if (cell < g.cells) {
+        for (let v = 0; v <= highest + 1; v++) {
+          labels[cell] = v;
+          enumerate(cell + 1, Math.max(highest, v));
+        }
+        return;
+      }
+      if (!verify(eng, labels)) return;
+      valid++;
+      const answer = Array.from({ length: g.edges }, (_, e) => labels[g.edgeA[e]] === labels[g.edgeB[e]] ? JOIN : WALL);
+      const base = initialState(eng, { propagate: false })!;
+      for (let mask = 0; mask < 1 << g.edges; mask++) {
+        const s = base.clone();
+        for (let e = 0; e < g.edges; e++) if (mask & (1 << e)) assert.ok(s.setEdge(e, answer[e]));
+        assert.ok(propagate(eng, s), JSON.stringify({ clues, labels: [...labels], mask }));
+        if (!s.isComplete() && mask === 0) {
+          const ds = allDeductions(eng, s);
+          assert.ok(ds);
+          for (const d of ds) assert.equal(d.value, answer[d.edge]);
+        }
+        for (let e = 0; e < g.edges; e++) assert.ok(!s.edge[e] || s.edge[e] === answer[e]);
+        for (const c of s.comps.values()) {
+          const area = labels.filter(x => x === labels[c.cells[0]]).length;
+          assert.ok(c.lo <= area && area <= c.hi && (c.areaMask === undefined || (c.areaMask & (1n << BigInt(area)))));
+        }
+      }
+    }
+    enumerate(1, 0);
+    assert.ok(valid, JSON.stringify(clues));
+  }
+});
+
+test('case comparisons respect the hypothetical limit and never guess on a symmetric board', () => {
+  const puzzle: Puzzle = {
+    width: 5, height: 4, clues: [{ type: 'match' }], holes: [11, 19],
+    walls: [{ a: 6, b: 7 }, { a: 7, b: 8 }, { a: 2, b: 7 }]
+  };
+  const capped = solveLogically(puzzle, { maxBifurcations: 0 });
+  assert.equal(capped.solved, false);
+  assert.equal(capped.bifurcations, 0);
+  const full = solveLogically(puzzle);
+  assert.ok(full.solved && full.techniques['match-cases']);
+  const ambiguous = solveLogically({ width: 3, height: 3, clues: [{ type: 'range', min: 3, max: 3 }] });
+  assert.ok(!ambiguous.solved && !ambiguous.broken);
+});
+
+test('cross-rule walkthrough steps reproduce the reference edges without search fallback', t => {
+  const file = 'public/presets/betaller.json';
+  if (!fs.existsSync(file)) return t.skip('Optional Betaller pack absent');
+  const levels: { id: string; puzzle: Puzzle; solution: number[] }[] = JSON.parse(fs.readFileSync(file, 'utf8')).levels;
+  for (const [id, tech] of [['0729', 'region-options'], ['0417', 'owner-quota'], ['0662', 'both-ways'],
+  ['1025', 'region-cases'], ['0372', 'match-cases'], ['0276', 'junction-cases']]) {
+    const level = levels.find(l => l.id.endsWith('/' + id))!;
+    const trace = buildWalkthrough(level.puzzle);
+    assert.ok(trace.solved && !trace.usedSearchFallback, id);
+    assert.ok(trace.steps.some(s => s.technique === tech && s.lessonId), tech);
+    const grid = createEngine(level.puzzle).grid;
+    const edges = trace.steps.at(-1)!.afterEdges;
+    for (let e = 0; e < grid.edges; e++) {
+      assert.equal(edges[e], level.solution[grid.edgeA[e]] === level.solution[grid.edgeB[e]] ? JOIN : WALL, id);
+    }
+  }
+});

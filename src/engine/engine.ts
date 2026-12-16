@@ -1,6 +1,9 @@
 import { makeGrid, type Grid } from './grid.ts';
 import { buildRules, type Deduction, type Rule } from './rules/index.ts';
 import { State, UNKNOWN } from './state.ts';
+import { regionOptions } from './rules/regionOptions.ts';
+import { matchTemplates } from './rules/matchTemplate.ts';
+import { ownerQuotas } from './rules/owners.ts';
 import type { Labels, Puzzle } from './types.ts';
 
 /** A puzzle compiled into grid + rule objects. */
@@ -115,18 +118,34 @@ function apply(state: State, ds: Deduction[], opts: PropagateOptions): boolean {
   return true;
 }
 
+/** Run another direct pass if only facts changed. Returns the first failing rule. */
+export function directRound(engine: Engine, state: State, out: Deduction[], small = false): string | null {
+  for (;;) {
+    const version = state.version;
+    for (const r of engine.rules) if (!r.propagate(state, out)) return r.kind;
+    if (out.length || state.isComplete()) return null;
+    if (state.version !== version) continue;
+    for (const r of engine.rules) {
+      if (r.refine && !r.refine(state, out)) return r.kind;
+      if (out.length || state.version !== version) break;
+    }
+    if (!out.length && state.version === version && !ownerQuotas(state, engine.rules, out)) return 'solitude';
+    if (!small && !out.length && state.version === version && engine.rules.some(r => r.kind === 'match') && !matchTemplates(state, engine.rules)) return 'match';
+    if (!out.length && state.version === version && !regionOptions(state, engine.rules, out, small)) return 'core';
+    if (out.length || state.version === version) return null;
+  }
+}
+
 /** Run all propagators to a fixpoint. Returns false on contradiction. */
 export function propagate(engine: Engine, state: State, opts: PropagateOptions = {}): boolean {
   const out: Deduction[] = [];
-  const rules = engine.rules;
-  const rLen = rules.length;
   const maxEdges = opts.maxEdges;
   const settledRef = opts.settledRef;
   for (;;) {
     out.length = 0;
     const v0 = state.version;
     const u0 = state.unknownCount;
-    for (let i = 0; i < rLen; i++) if (!rules[i].propagate(state, out)) return false;
+    if (directRound(engine, state, out, !!settledRef)) return false;
     if (out.length && !apply(state, out, opts)) return false;
     if (maxEdges !== undefined && settledRef && settledRef.count >= maxEdges) return true;
     // Fixpoint: no edge set and no fact narrowed this round.

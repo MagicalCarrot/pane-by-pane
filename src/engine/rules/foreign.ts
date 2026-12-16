@@ -269,6 +269,24 @@ interface PreparedCompass {
 
 /** Original Glimmith compass counts cells of its region anywhere on each side. */
 export class CompassRule implements Rule {
+  /** A partial region may undershoot a compass but can never undo an excess. */
+  overQuota(cells: number[], w: number): boolean {
+    for (const cell of cells) {
+      const clue = this.prepared[this.clueAtCell[cell]];
+      if (!clue) continue;
+      let u = 0, d = 0, l = 0, r = 0;
+      for (const c of cells) {
+        const x = c % w, y = Math.floor(c / w);
+        if (y < clue.y) u++;
+        if (y > clue.y) d++;
+        if (x < clue.x) l++;
+        if (x > clue.x) r++;
+      }
+      if ((clue.up >= 0 && u > clue.up) || (clue.down >= 0 && d > clue.down) ||
+        (clue.left >= 0 && l > clue.left) || (clue.right >= 0 && r > clue.right)) return true;
+    }
+    return false;
+  }
   readonly kind = 'compass';
   private readonly clues: CompassClue[];
   private preparedGrid: Grid | null = null;

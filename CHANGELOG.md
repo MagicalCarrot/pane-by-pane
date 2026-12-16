@@ -1,5 +1,129 @@
 # Changelog
 
+## Unreleased — Cross-rule solver improvements
+
+### Added
+
+- **Connected outlines** (`region-options`) grow a region one joined block at a time. Area, wall, shape and Compass constraints prune candidates. Only complete lists can narrow the area or force common edges.
+- **Symbol ownership** (`owner-quota`) reserves cells for Solitude and single-symbol Rose regions. It checks reachability, Compass quotas and the area left after accounting for every other owner.
+- **Large Match templates** test whether congruent copies can cover each remaining cell. A successful coverage check leaves the shape possible. It does not prove the copies fit together.
+- **Shared consequences** (`both-ways`) keep edges forced by both a join and a wall. When simpler deductions stall, `region-cases`, `match-cases` and `junction-cases` compare complete lists of outlines, common areas or edge patterns at one or two adjacent junctions. Each case uses direct propagation with no nested split. Incomplete comparisons produce no marks.
+- **Walkthroughs** include technique weights, tiers, guide links and explanations in English, Chinese and Korean. The workspace guide `glimmith-deduction-skills.md` explains when and how to apply the deductions, with practice puzzles.
+
+### Solver and rating results
+
+The official Betaller pack ran in both modes with the same 2.5-second deadline per puzzle, unchanged puzzle rules and unchanged search depth. Reference partitions were used only for verification. All 21 represented rule groups reached 80% in full logical mode. Groups overlap.
+
+| Metric | v1.4.0 | Cross-rule pass |
+| --- | ---: | ---: |
+| Logical solves | 1020/1229 (83.0%) | **1127/1229 (91.7%)** |
+| Direct solves without lookahead or bifurcation | 428/1229 (34.8%) | **538/1229 (43.8%)** |
+| False contradictions / incorrect solutions | 0 / 0 | 0 / 0 |
+| Logical timeouts | 35 | 34 |
+| Mean logical time | 202.97 ms | 191.00 ms |
+| Mean direct-only time | 6.44 ms | 17.25 ms |
+| Exact star matches | 510 (41.5%) | 517 (42.1%) |
+| Within one star | 1,080 (87.9%) | 1,080 (87.9%) |
+| Mean absolute star error | 0.730 | 0.721 |
+
+The solver gained 108 logical solves and lost one to the deadline (`Zone3/5-inequality/0910`). Of the 102 puzzles still unsolved, 68 stalled before the deadline. Direct checks cost more time but solved 110 additional puzzles without hypothetical steps. The five-fold threshold experiment placed 1,077 ratings within one star on held-out folds. Rating thresholds stayed unchanged.
+
+| Rule | v1.4.0 logical | Cross-rule logical | Current timeouts |
+| --- | ---: | ---: | ---: |
+| `areaNumber` | 163/218 (74.8%) | 193/218 (88.5%) | 4 |
+| `boxy` | 51/65 (78.5%) | 57/65 (87.7%) | 3 |
+| `bricky` | 81/96 (84.4%) | 92/96 (95.8%) | 1 |
+| `compass` | 83/129 (64.3%) | 104/129 (80.6%) | 12 |
+| `delta` | 84/99 (84.8%) | 93/99 (93.9%) | 2 |
+| `difference` | 57/70 (81.4%) | 67/70 (95.7%) | 2 |
+| `fenceShape` | 150/170 (88.2%) | 161/170 (94.7%) | 5 |
+| `gemini` | 89/117 (76.1%) | 103/117 (88.0%) | 4 |
+| `inequality` | 62/72 (86.1%) | 66/72 (91.7%) | 3 |
+| `loopy` | 61/78 (78.2%) | 70/78 (89.7%) | 4 |
+| `match` | 25/40 (62.5%) | 33/40 (82.5%) | 1 |
+| `mingle` | 83/98 (84.7%) | 96/98 (98.0%) | 1 |
+| `mismatch` | 84/99 (84.8%) | 88/99 (88.9%) | 5 |
+| `nonBoxy` | 60/70 (85.7%) | 67/70 (95.7%) | 1 |
+| `polyomino` | 147/171 (86.0%) | 160/171 (93.6%) | 4 |
+| `range` | 241/292 (82.5%) | 269/292 (92.1%) | 8 |
+| `rose` | 138/182 (75.8%) | 156/182 (85.7%) | 13 |
+| `shapeBank` | 234/236 (99.2%) | 236/236 (100.0%) | 0 |
+| `sizeSeparation` | 61/90 (67.8%) | 81/90 (90.0%) | 2 |
+| `solitude` | 60/87 (69.0%) | 71/87 (81.6%) | 12 |
+| `watchtower` | 64/85 (75.3%) | 70/85 (82.4%) | 3 |
+
+### Verification and limitations
+
+- All 202 tests passed, including five Android signing fixtures. Typechecking, the benchmark script checks and the production web build passed.
+- Exhaustive 3×2 checks test direct propagation on every subset of every valid completion for 18 clue combinations. Additional tests cover ambiguous boards, hypothetical limits and six walkthrough replays. Newly solved examples include Match 0372, Watchtower 0662, Gemini/Delta 1025 and Mingle 0276.
+- The pack has no fixed Palisade puzzles. A separate `node scripts/benchmark-solver.ts --fixed-fences` run replaced rotatable fences with fixed sides derived from reference partitions. These more constrained variants yielded 165/170 logical solves and 136/170 direct solves with one logical timeout and no errors. They are excluded from the official results.
+- Deadline-sensitive counts can vary with system load. Compass is one lost solve away from falling below 80%.
+
+## v1.4.0 (since commit `05e8e93`)
+
+### Added
+
+- **Mismatch** now tracks how many distinct shapes of each area remain. It joins pockets that cannot split, prevents a region from closing in an already used shape, and reserves sets of three or four shapes for components that cannot merge. Placement checks eliminate choices that strand a cell or force a duplicate.
+- **Match** derives region area from Rose or Solitude counts and checks checkerboard balance in each pocket. It compares placements across the board, transfers features between large partial shapes, and tests rotations, translations and reflections for two congruent halves.
+- **Difference** retains non-contiguous area choices across merges and hypothetical branches. It checks signed sums along paths and cycles, reserves space for distinct regions, and tests which cells are reachable at each possible area. The chain cache tracks the state, fact version and remaining edge count.
+- **Hints and walkthroughs** explain six new tier-3 techniques in English, Chinese and Korean, with links to the corresponding Solving Guide lessons. The more expensive checks run only when simpler rules stall. Work limits leave untested possibilities open.
+- **Benchmark tools** run from the repository root with the local Betaller pack. Use `node scripts/benchmark-solver.ts --json=results.json` with a new output filename, then `node scripts/calibrate-solver.ts results.json` for the five-fold comparison. The benchmark also accepts a rule name or `--direct-only`.
+
+### Solver and rating results
+
+The same 1,229 puzzles ran on Node 24.21.0 with a 2.5-second deadline per puzzle per mode and unchanged search depth. The solver received no reference solutions. Completed partitions were verified against the rules and compared with the reference by edge. The v1.3.0 rerun solved 947 puzzles with 39 timeouts, compared with 946 and 40 in the release handoff.
+
+| Metric | v1.3.0 rerun | v1.4.0 |
+| --- | ---: | ---: |
+| Logical solves | 947 (77.1%) | **1,020 (83.0%)** |
+| Direct solves without lookahead or bifurcation | 379 (30.8%) | **428 (34.8%)** |
+| False contradictions / incorrect solutions | 0 / 0 | 0 / 0 |
+| Timeouts | 39 | 35 |
+| Mean logical solve time | 211.74 ms | 202.97 ms |
+| Mean direct-only time | 6.00 ms | 6.44 ms |
+| Exact star matches | 518 (42.1%) | 510 (41.5%) |
+| Within one star | 1,053 (85.7%) | 1,080 (87.9%) |
+| Mean absolute star error | 0.747 | 0.730 |
+
+The full run gained 75 solves and lost two to the deadline. Both `Zone3/1-tatami/0508` and `Zone3/8-endgame/0233` matched their references on separate retries under the same limit (1.92 s and 2.47 s). The table excludes those retries. Of 209 puzzles left unsolved, 35 reached the deadline. Timings and borderline results vary with system load.
+
+Direct solves rose from 7 to 30 for Mismatch, 6 to 22 for Match, and 7 to 14 for Difference. The focused runs after phases A, B and C solved 84/99, 25/40 and 57/70 respectively in full logical mode. Puzzles can have several rules, so rows overlap.
+
+| Rule | v1.3.0 logical | v1.4.0 logical | v1.4.0 timeouts |
+| --- | ---: | ---: | ---: |
+| `mismatch` | 45/99 (45.5%) | 84/99 (84.8%) | 4 |
+| `match` | 16/40 (40.0%) | 25/40 (62.5%) | 2 |
+| `difference` | 35/70 (50.0%) | 57/70 (81.4%) | 2 |
+| `areaNumber` | 157/218 (72.0%) | 163/218 (74.8%) | 7 |
+| `boxy` | 44/65 (67.7%) | 51/65 (78.5%) | 4 |
+| `bricky` | 77/96 (80.2%) | 81/96 (84.4%) | 4 |
+| `compass` | 81/129 (62.8%) | 83/129 (64.3%) | 10 |
+| `delta` | 80/99 (80.8%) | 84/99 (84.8%) | 1 |
+| `fenceShape` | 135/170 (79.4%) | 150/170 (88.2%) | 7 |
+| `gemini` | 85/117 (72.6%) | 89/117 (76.1%) | 1 |
+| `inequality` | 55/72 (76.4%) | 62/72 (86.1%) | 2 |
+| `loopy` | 56/78 (71.8%) | 61/78 (78.2%) | 3 |
+| `mingle` | 78/98 (79.6%) | 83/98 (84.7%) | 2 |
+| `nonBoxy` | 57/70 (81.4%) | 60/70 (85.7%) | 1 |
+| `polyomino` | 143/171 (83.6%) | 147/171 (86.0%) | 5 |
+| `range` | 227/292 (77.7%) | 241/292 (82.5%) | 10 |
+| `rose` | 127/182 (69.8%) | 138/182 (75.8%) | 12 |
+| `shapeBank` | 234/236 (99.2%) | 234/236 (99.2%) | 2 |
+| `sizeSeparation` | 59/90 (65.6%) | 61/90 (67.8%) | 3 |
+| `solitude` | 57/87 (65.5%) | 60/87 (69.0%) | 11 |
+| `watchtower` | 61/85 (71.8%) | 64/85 (75.3%) | 3 |
+
+### Difficulty calibration
+
+With the new deductions and previous scoring, 1,045 puzzles were within one star. Five-fold validation stratified by official rating favored a one-time cost for global placement comparison, a Mismatch inventory cost and revised star thresholds. On the calibration run, 1,070/1,229 held-out predictions were within one star (87.1%). Exact matches fell, a tradeoff for better within-one-star accuracy. Scoring uses puzzle structure and deduction work only. The generator's early star cap includes the same costs.
+
+### Verification
+
+- All 200 tests passed, including five Android signing fixtures run separately with Git Bash. TypeScript checks and the production web build passed.
+- Ten new tests cover placement support, shape reservations, large congruent regions, discrete domains, signed paths, reachability and cache isolation. The small-board test independently enumerates every valid partition and every subset of its edges on 3×2 boards across ten rule combinations.
+- The old 2×2 Difference fixture required at least five cells. It now tests early rejection, alongside a solvable 4×2 case for domain and forced-exit deductions.
+- Seven newly solved walkthroughs matched every reference edge without complete search. Examples include `0349` (distinct shape coverage), `1177` (congruent halves), `0915` (reachable areas) and `0929` (difference paths).
+
 ## v1.3.0 (since commit `9c9d5b7`)
 
 ### Added

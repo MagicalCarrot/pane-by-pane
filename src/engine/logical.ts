@@ -1,9 +1,10 @@
-import { createEngine, initialState, propagate, verify, type Engine, type Step } from './engine.ts';
+import { createEngine, directRound, initialState, propagate, verify, type Engine, type Step } from './engine.ts';
 import type { CoreRule } from './rules/core.ts';
 import type { RoseRule } from './rules/rose.ts';
 import type { Deduction } from './rules/rule.ts';
 import type { WatchtowerRule } from './rules/topo.ts';
 import { chooseEdge } from './solver.ts';
+import { regionOptions } from './rules/regionOptions.ts';
 import { JOIN, UNKNOWN, WALL, type State } from './state.ts';
 import type { Labels, Puzzle } from './types.ts';
 
@@ -91,6 +92,18 @@ export const SKILL_WEIGHT: Record<string, number> = {
   'nonboxy-cavity': 0.70,
   'difference-domain': 0.72,
   // Tier 3: Global placement / reachability / ownership / lookahead skills
+  'mismatch-partition': 1.05,
+  'mismatch-cover': 1.25,
+  'match-cover': 1.20,
+  'match-twins': 1.35,
+  'region-options': 1.22,
+  'owner-quota': 1.18,
+  'both-ways': 2.5,
+  'match-cases': 2.8,
+  'region-cases': 2.8,
+  'junction-cases': 2.8,
+  'difference-path': 1.10,
+  'difference-reach': 1.15,
   'shape-place': 0.85,
   'reach-exact': 0.90,
   'reach-bridge': 0.95,
@@ -108,6 +121,14 @@ export const SKILL_WEIGHT: Record<string, number> = {
 
 function stepBaseWeight(tech: string, tier: number): number {
   return tech === 'bifurcation' ? hypoSkillWeight(tier) : (SKILL_WEIGHT[tech] ?? tier * 0.25);
+}
+
+// Global inventory bookkeeping and one-time cost of comparing complete
+// placements. Count the latter once even if one comparison fixes many edges.
+const INVENTORY_COST = 0.4;
+const COVER_COST = 0.8;
+function usesGlobalCover(tech: string): boolean {
+  return tech === 'match-cover' || tech === 'match-twins' || tech === 'mismatch-cover';
 }
 
 function staticDifficultyBase(engine: Engine): number {
@@ -134,7 +155,8 @@ function staticDifficultyBase(engine: Engine): number {
     (rk.has('bricky') || rk.has('loopy') || rk.has('watchtower') ? 0.25 : 0) +
     (rk.has('solitude') || rk.has('boxy') || rk.has('nonBoxy') ? 0.2 : 0) +
     (rk.has('shapeBank') || rk.has('gemini') || rk.has('delta') ? 0.2 : 0);
-  return 0.48 * scale + 0.41 * logSize + 0.26 * ruleSpan + 0.20 * relPenalty + 0.36 * sparsity;
+  return 0.48 * scale + 0.41 * logSize + 0.26 * ruleSpan + 0.20 * relPenalty + 0.36 * sparsity +
+    (rk.has('mismatch') ? INVENTORY_COST : 0);
 }
 
 /**
@@ -160,8 +182,8 @@ export interface LogicalOptions {
   /**
    * Optional known valid solution (used by the generator). Since all clues are
    * true of this solution and propagators are sound, only the edge value
-   * opposite to `knownSolution` can ever cause a contradiction in lookahead
-   * and bifurcation — halving search work with bit-for-bit identical output.
+   * opposite to `knownSolution` can cause a contradiction in lookahead.
+   * Case comparisons still need both alternatives.
    */
   knownSolution?: Labels;
 }
@@ -196,6 +218,7 @@ export function solveLogically(puzzle: Puzzle | Engine, opts: LogicalOptions = {
   let capDirect = 0;
   let capAdv = 0;
   let capLookEdges = 0;
+  let capCover = 0;
   let capBifSum = 0;
   let capBifCount = 0;
   const overStarCap = (extraLookEdges = 0, extraHypoTier = 0): boolean => {
@@ -205,6 +228,7 @@ export function solveLogically(puzzle: Puzzle | Engine, opts: LogicalOptions = {
       for (const [tech, cnt] of Object.entries(s.techniques)) {
         const bw = stepBaseWeight(tech, s.tier);
         if (bw > capMaxSkill) capMaxSkill = bw;
+        if (usesGlobalCover(tech)) capCover = COVER_COST;
         const eff = bw * (1 + 0.25 * Math.log1p(Math.max(0, cnt - 1)));
         if (tech === 'bifurcation') {
           capBifCount++;
@@ -229,7 +253,7 @@ export function solveLogically(puzzle: Puzzle | Engine, opts: LogicalOptions = {
     }
     const lookEdges = capLookEdges + extraLookEdges;
     const lb =
-      baseScore +
+      baseScore + capCover +
       0.12 * maxSkill +
       0.04 * (Math.log1p(capDirect) / denom) +
       0.20 * (Math.log1p(capAdv) / denom) +
@@ -244,7 +268,6 @@ export function solveLogically(puzzle: Puzzle | Engine, opts: LogicalOptions = {
       result.maxTier = Math.max(result.maxTier, s.tier);
       for (const [t, n] of Object.entries(s.techniques)) result.techniques[t] = (result.techniques[t] ?? 0) + n;
     }
-    result.bifurcations = result.techniques['bifurcation'] ?? 0;
     if (state) result.progress = engine.grid.edges === 0 ? 1 : 1 - state.unknownCount / engine.grid.edges;
     result.difficulty = difficultyScore(result, engine);
     result.stars = starsFor(result.difficulty);
@@ -325,12 +348,21 @@ export function solveLogically(puzzle: Puzzle | Engine, opts: LogicalOptions = {
       result.altSolution = found.altSolution;
       return finish(state);
     }
-    if (!state.setEdge(found.edge, found.value)) {
-      result.broken = true;
-      return finish(state);
+    const cases = new Set<number>();
+    for (const d of found.deductions) {
+      if (state.edge[d.edge] === d.value) continue;
+      const pivot = d.pivot ?? (d.technique === 'bifurcation' ? d.edge : -1);
+      if (!cases.has(pivot)) {
+        if (result.bifurcations >= maxBif) break;
+        cases.add(pivot);
+        result.bifurcations++;
+      }
+      if (!state.setEdge(d.edge, d.value)) {
+        result.broken = true;
+        return finish(state);
+      }
+      steps.push({ tier: d.tier, techniques: { [d.technique]: 1 }, edges: 1 });
     }
-    steps.push({ tier: hypotheticalTier(found.inner), techniques: { bifurcation: 1 }, edges: 1 });
-    result.bifurcations++;
   }
 }
 
@@ -352,6 +384,18 @@ export const TECHNIQUE_LABELS: Record<string, string> = {
   'fence-deadend': '삼면 막힌 울타리는 좁은 막다른 길이라 서로 이어질 수 없습니다',
   'shape-bank-geom': '도형 창고의 공통 크기·형태 제한에 따라 이 변이 경계선으로 정해집니다',
   'mismatch-count': '작은 모양이 모두 쓰였으므로 이 구역은 더 나눌 수 없습니다',
+  'mismatch-partition': '남은 서로 다른 모양 둘 이상으로 이 공간을 채울 수 없어 한 구역으로 이어요.',
+  'mismatch-cover': '다른 칸을 덮지 못하거나 모양이 겹치는 배치를 제외하면 이 변이 정해집니다.',
+  'match-cover': '모든 칸을 같은 모양으로 덮어야 합니다. 다른 조각을 막는 배치를 빼면 이 변이 정해집니다.',
+  'match-twins': '두 구역을 옮기거나 돌리거나 뒤집어 맞춰 보세요. 기존 경계와 맞는 모든 대응에서 이 변이 같습니다.',
+  'region-options': '단서에 맞는 모든 연결된 윤곽에서 이 변의 상태가 같습니다.',
+  'owner-quota': '각 기호에 속해야 하는 칸을 넓이와 나침반 한도에 반영한 뒤 양쪽의 가능한 주인을 비교합니다.',
+  'both-ways': '한 변을 막거나 이어 보아도 두 경우 모두 이 변의 결론이 같습니다.',
+  'match-cases': '전체 넓이의 약수인 후보를 각각 적용하면 남은 모든 경우에서 이 변이 정해집니다.',
+  'region-cases': '각 윤곽을 닫고 주변 단서를 적용해 남은 모든 경우에 공통인 결론을 사용합니다.',
+  'junction-cases': '인접한 꼭짓점 한두 곳의 경계 배치를 모두 비교합니다. 모순이 없는 모든 경우에서 결과가 같습니다.',
+  'difference-path': '경로를 따라 넓이 차이를 더하거나 빼도 모든 경로에서 차이가 0이 될 수 없으므로 두 칸을 나눕니다.',
+  'difference-reach': '가능한 넓이마다 그 넓이를 허용하는 연결된 칸을 세어 보면 모두 이 변 너머의 칸이 필요합니다.',
   'mingle-merge': '같은 모양이 맞닿을 수 없으므로 두 구역을 합쳐야 합니다',
   bricky: '한 꼭짓점에 경계선 넷이 모일 수 없으니 남은 변은 이어집니다',
   'bricky-size-sep': '벽돌 무늬와 차이화 규칙상 같은 넓이의 대각선 칸은 연결되어야 합니다',
@@ -398,16 +442,16 @@ export function nextDeduction(engine: Engine, state: State): Deduction | null {
 export function allDeductions(engine: Engine, state: State): Deduction[] | null {
   const work = state.clone();
   const out: Deduction[] = [];
-  for (const r of engine.rules) if (!r.propagate(work, out)) return null;
+  if (directRound(engine, work, out)) return null;
   if (state.isComplete()) return [];
   out.sort((a, b) => a.tier - b.tier);
   const seen = new Set<number>();
   const fresh = out.filter((d) => state.edge[d.edge] === 0 && !seen.has(d.edge) && seen.add(d.edge));
   if (fresh.length) return fresh;
-  const looks = lookahead(engine, state);
+  const looks = lookahead(engine, work);
   if (looks.length) return looks;
-  const b = bifurcate(engine, state);
-  return b ? [{ edge: b.edge, value: b.value, technique: 'bifurcation', tier: hypotheticalTier(b.inner) }] : [];
+  const b = bifurcate(engine, work);
+  return b?.deductions ?? [];
 }
 
 /**
@@ -612,16 +656,15 @@ function breaksAtOnce(
 }
 
 /**
- * Find the edge whose one value leads to a contradiction with the least work
- * inside the hypothetical (edges settled before it breaks) — the "what-if" a
- * human would spot first.
+ * Collect consequences of mutually exhaustive edge choices in one sweep.
+ * Each hypothetical runs direct propagation only.
  */
 function bifurcate(
   engine: Engine,
   state: State,
   deadlineMs?: number,
   knownSolution?: Labels,
-): { edge: number; value: 1 | 2; inner: number; altSolution?: Labels } | null {
+): { deductions: Deduction[]; altSolution?: Labels } | null {
   const g = engine.grid;
   const tried = new Set<number>();
   const order: number[] = [chooseEdge(state)];
@@ -630,46 +673,122 @@ function bifurcate(
   }
   const large = g.edges > 220;
   const maxCandidates = large ? 48 : Infinity;
-  const quickInner = large ? 6 : 3;
-  let best: { edge: number; value: 1 | 2; inner: number; altSolution?: Labels } | null = null;
-  const settledRef = { count: 0 };
+  const forced = new Map<number, Deduction>();
   for (const e of order) {
-    if (tried.has(e)) continue;
-    if (tried.size >= maxCandidates) break;
+    if (tried.has(e) || forced.has(e)) continue;
+    if (tried.size >= maxCandidates || forced.size >= 8) break;
     if (deadlineMs !== undefined && Date.now() >= deadlineMs) break;
     tried.add(e);
-    if (knownSolution) {
-      const solVal: 1 | 2 = knownSolution[g.edgeA[e]] === knownSolution[g.edgeB[e]] ? JOIN : WALL;
-      const v: 1 | 2 = solVal === JOIN ? WALL : JOIN;
+    let joined: State | undefined;
+    for (const v of [JOIN, WALL] as const) {
       const next = state.clone();
-      settledRef.count = 0;
-      const capEdges = best ? best.inner : undefined;
-      if (!next.setEdge(e, v) || !propagate(engine, next, { stepwise: true, settledRef, maxEdges: capEdges })) {
-        const inner = settledRef.count;
-        if (!best || inner < best.inner) best = { edge: e, value: solVal, inner };
-        if (inner <= quickInner) return best;
-      } else if (next.isComplete()) {
-        const labels = next.labels();
-        if (verify(engine, labels)) {
-          // Setting edge `e` opposite to `knownSolution` completed to a distinct valid solution:
-          // puzzle is non-unique and cannot be logically solved.
-          return { edge: -1, value: JOIN, inner: 0, altSolution: labels };
-        }
+      const settledRef = { count: 0 };
+      if (!next.setEdge(e, v) || !propagate(engine, next, { settledRef })) {
+        forced.set(e, { edge: e, value: v === JOIN ? WALL : JOIN, tier: hypotheticalTier(settledRef.count), technique: 'bifurcation' });
+        break;
       }
-    } else {
-      for (const v of [JOIN, WALL] as const) {
-        const next = state.clone();
-        settledRef.count = 0;
-        const capEdges = best ? best.inner : undefined;
-        if (!next.setEdge(e, v) || !propagate(engine, next, { stepwise: true, settledRef, maxEdges: capEdges })) {
-          const inner = settledRef.count;
-          if (!best || inner < best.inner) best = { edge: e, value: v === JOIN ? WALL : JOIN, inner };
-          if (inner <= quickInner) return best;
+      if (knownSolution && next.isComplete() &&
+        (knownSolution[g.edgeA[e]] === knownSolution[g.edgeB[e]]) !== (v === JOIN)) {
+        const labels = next.labels();
+        if (verify(engine, labels)) return { deductions: [], altSolution: labels };
+      }
+      if (!joined) { joined = next; continue; }
+      // The alternatives exhaust the possibilities. Only keep edges actually
+      // resolved the same way under both, never a shared UNKNOWN.
+      for (let i = 0; i < g.edges; i++) {
+        const value = next.edge[i];
+        if (!state.edge[i] && value && joined.edge[i] === value && !forced.has(i)) {
+          forced.set(i, { edge: i, value: value as 1 | 2, tier: 5, technique: 'both-ways', pivot: e });
         }
       }
     }
   }
-  return best;
+  if (forced.size) return { deductions: [...forced.values()] };
+  if (deadlineMs !== undefined && Date.now() >= deadlineMs) return null;
+  const deductions = regionCases(engine, state, deadlineMs);
+  return deductions.length ? { deductions } : null;
+}
+
+/** A single hypothetical round with a whole region as the alternative.
+ * No recursive bifurcations. A timeout abandons the entire comparison. */
+function regionCases(engine: Engine, state: State, deadline?: number): Deduction[] {
+  const g = state.grid;
+  let budget = 160;
+  function compare<T>(choices: T[], apply: (s: State, choice: T) => boolean, technique: string): Deduction[] {
+    let common: Uint8Array | undefined;
+    budget -= choices.length;
+    if (budget < 0) return [];
+    for (const choice of choices) {
+      if (deadline !== undefined && Date.now() >= deadline) return [];
+      const s = state.clone();
+      if (!apply(s, choice) || !propagate(engine, s, technique === 'match-cases' ? {} : { settledRef: { count: 0 } })) continue;
+      if (s.isComplete() && !verify(engine, s.labels())) continue;
+      if (!common) common = s.edge.slice();
+      else {
+        let any = false;
+        for (let i = 0; i < g.edges; i++) {
+          if (common[i] !== s.edge[i]) common[i] = 0;
+          if (common[i] && !state.edge[i]) any = true;
+        }
+        // Intersections can only shrink. Stop without making a deduction.
+        if (!any) return [];
+      }
+    }
+    const result: Deduction[] = [];
+    if (common) for (let i = 0; i < g.edges; i++) if (common[i] && !state.edge[i]) {
+      result.push({ edge: i, value: common[i] as 1 | 2, tier: 6, technique });
+    }
+    return result;
+  }
+  if (engine.rules.some(r => r.kind === 'match')) {
+    const c = state.compById[state.compIds[0]]!;
+    const sizes = [];
+    for (let i = c.lo; i <= c.hi; i++) if (g.activeCount % i === 0) sizes.push(i);
+    if (sizes.length > 1) {
+      const ds = compare(sizes, (s, n) => s.narrow(c, n, n), 'match-cases');
+      if (ds.length) return ds;
+    }
+  }
+  const lists: number[][][] = [];
+  regionOptions(state, engine.rules, [], false, lists);
+  lists.sort((a, b) => a.length - b.length);
+  const inside = new Int32Array(g.cells);
+  let stamp = 0;
+  for (const options of lists) {
+    if (options.length > budget) break;
+    const ds = compare(options, (s, cells) => {
+      stamp++;
+      for (const c of cells) inside[c] = stamp;
+      for (const c of cells) for (let j = 0; j < g.adj[c].length; j++) {
+        if (!s.setEdge(g.adjEdge[c][j], inside[g.adj[c][j]] === stamp ? JOIN : WALL)) return false;
+      }
+      return true;
+    }, 'region-cases');
+    if (ds.length) return ds;
+  }
+  // One junction or two adjacent junctions. The largest patch has seven
+  // internal edges. Each pattern gets direct propagation, never another split.
+  for (const [w, h] of [[2, 2], [3, 2], [2, 3]]) {
+    if (w * h > 4 && g.activeCount > 64) break;
+    if (w === 2 && h === 2) budget = 420;
+    if (w === 3) budget = 1800;
+    for (let y = 0; y <= g.h - h; y++) for (let x = 0; x <= g.w - w; x++) {
+      const edges: number[] = [];
+      for (let row = y; row < y + h; row++) for (let col = x; col < x + w; col++) {
+        const c = row * g.w + col;
+        for (let j = 0; j < g.adj[c].length; j++) {
+          const b = g.adj[c][j], e = g.adjEdge[c][j];
+          if (b > c && b % g.w < x + w && Math.floor(b / g.w) < y + h && !state.edge[e]) edges.push(e);
+        }
+      }
+      if (edges.length < w * h - 2) continue;
+      if (budget < (1 << edges.length) || (deadline !== undefined && Date.now() >= deadline)) return [];
+      const ds = compare(Array.from({ length: 1 << edges.length }, (_, i) => i),
+        (s, mask) => edges.every((e, i) => s.setEdge(e, mask & (1 << i) ? WALL : JOIN)), 'junction-cases');
+      if (ds.length) return ds;
+    }
+  }
+  return [];
 }
 
 /**
@@ -752,12 +871,14 @@ export function difficultyScore(r: Pick<LogicalResult, 'steps' | 'maxTier' | 'so
   let direct = 0;
   let adv = 0;
   let lookEdges = 0;
+  let cover = 0;
   let bifSum = 0;
   let bifCount = 0;
   for (const s of r.steps) {
     for (const [tech, cnt] of Object.entries(s.techniques)) {
       const bw = stepBaseWeight(tech, s.tier);
       if (bw > maxSkill) maxSkill = bw;
+      if (usesGlobalCover(tech)) cover = COVER_COST;
       const eff = bw * (1 + 0.25 * Math.log1p(Math.max(0, cnt - 1)));
       if (tech === 'bifurcation') {
         bifCount++;
@@ -771,7 +892,7 @@ export function difficultyScore(r: Pick<LogicalResult, 'steps' | 'maxTier' | 'so
     }
   }
   const score =
-    staticDifficultyBase(engine) +
+    staticDifficultyBase(engine) + cover +
     0.12 * maxSkill +
     0.04 * (Math.log1p(direct) / denom) +
     0.20 * (Math.log1p(adv) / denom) +
@@ -782,7 +903,7 @@ export function difficultyScore(r: Pick<LogicalResult, 'steps' | 'maxTier' | 'so
   return Math.round(score * 100) / 100;
 }
 
-const STAR_THRESHOLDS = [2.22, 3.2, 4.93, 5.72, 6.46, 8.93];
+const STAR_THRESHOLDS = [1.97, 3.25, 4.73, 5.57, 6.66, 8.83];
 export function starsFor(score: number): number {
   let s = 1;
   for (const t of STAR_THRESHOLDS) if (score >= t) s++;

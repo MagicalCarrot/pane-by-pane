@@ -212,19 +212,31 @@ test('FenceShapeRule fence-deadend, CompassRule span/reach, and SolitudeRule sol
 });
 
 test('DifferenceRule difference-domain narrows discrete sets and forces corner joins', () => {
-  const diffDom: Puzzle = {
-    width: 2,
-    height: 2,
+  // The old 2x2 fixture needs at least 1 + 4 cells for the first mark.
+  // It now fails the area budget before any additional edge can be set.
+  const impossible = solveLogically({
+    width: 2, height: 2,
     clues: [
       { type: 'range', max: 4 },
       { type: 'difference', edge: { a: 0, b: 2 }, value: 3 },
       { type: 'difference', edge: { a: 0, b: 1 }, value: 1 },
     ],
+  });
+  assert.ok(impossible.broken);
+  const diffDom: Puzzle = {
+    width: 4,
+    height: 2,
+    clues: [
+      { type: 'range', max: 4 },
+      { type: 'difference', edge: { a: 0, b: 4 }, value: 3 },
+      { type: 'difference', edge: { a: 0, b: 1 }, value: 1 },
+    ],
   };
   const res = solveLogically(diffDom);
+  assert.ok(res.solved);
   assert.ok(
-    (res.techniques['difference-domain'] ?? 0) > 0 || (res.techniques['forced-exit'] ?? 0) > 0,
-    `Expected difference-domain or forced-exit, got ${JSON.stringify(res.techniques)}`,
+    (res.techniques['difference-domain'] ?? 0) > 0 && (res.techniques['forced-exit'] ?? 0) > 0,
+    `Expected difference-domain and forced-exit, got ${JSON.stringify(res.techniques)}`,
   );
 });
 

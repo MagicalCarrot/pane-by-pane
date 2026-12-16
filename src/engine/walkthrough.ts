@@ -1,6 +1,7 @@
 import { createEngine, initialState, verify, type Engine } from './engine.ts';
 import { cellXY, edgeBetween, type Grid } from './grid.ts';
 import { allDeductions, SKILL_WEIGHT } from './logical.ts';
+import { directRound } from './engine.ts';
 import type { Deduction } from './rules/rule.ts';
 import { solve } from './solver.ts';
 import { chooseEdge } from './solver.ts';
@@ -123,6 +124,18 @@ export const TECHNIQUE_TO_LESSON: Record<string, string> = {
   'fence-deadend': 'fenceDeadEnd',
   'shape-bank-geom': 'bankGeometry',
   'mismatch-count': 'mismatchInventory',
+  'mismatch-partition': 'mismatchInventory',
+  'mismatch-cover': 'mismatchInventory',
+  'match-cover': 'matchFeature',
+  'match-twins': 'matchFeature',
+  'region-options': 'shapeFilter',
+  'owner-quota': 'solitudeEmpty',
+  'both-ways': 'sealContradiction',
+  'match-cases': 'matchDivisorParity',
+  'region-cases': 'shapeFilter',
+  'junction-cases': 'sealContradiction',
+  'difference-path': 'diffParityBounds',
+  'difference-reach': 'diffParityBounds',
   'mingle-merge': 'mingleExclude',
   bricky: 'vertex',
   'bricky-size-sep': 'brickySizeSep',
@@ -412,6 +425,7 @@ function clusterDeductions(
   const tech = atTier[0].technique;
   const sameTech = atTier.filter((d) => d.technique === tech);
 
+  if (tech === 'both-ways') return sameTech.filter(d => d.pivot === sameTech[0].pivot);
   if (tech === 'lookahead' || tech === 'bifurcation' || sameTech.length === 1) return [sameTech[0]];
 
   // Consecutive / same-round applications of a simple skill apply together in one step.
@@ -530,9 +544,9 @@ function buildStepHighlights(
 
 function narrowFactsOnly(engine: Engine, state: State): boolean {
   const scratch: Deduction[] = [];
-  for (const r of engine.rules) {
-    if (!r.propagate(state, scratch)) return false;
-  }
+  // Leave the next placement refinement to allDeductions so its reason
+  // is presented before its consequences appear as ordinary shape steps.
+  for (const r of engine.rules) if (!r.propagate(state, scratch)) return false;
   return true;
 }
 
@@ -599,13 +613,7 @@ function traceContradictionChain(
 
   for (let round = 0; round < maxSubSteps; round++) {
     const ds: Deduction[] = [];
-    let failedRule: string | null = null;
-    for (const r of engine.rules) {
-      if (!r.propagate(sim, ds)) {
-        failedRule = r.kind;
-        break;
-      }
-    }
+    const failedRule = directRound(engine, sim, ds);
     if (failedRule !== null) {
       conflictRule = failedRule;
       const prev = subSteps[subSteps.length - 1];
@@ -885,6 +893,7 @@ export function buildWalkthrough(puzzle: Puzzle, opts: BuildWalkthroughOptions =
         applied,
       );
 
+      if (pending[0].pivot !== undefined) focusEdges.push({ edge: pending[0].pivot, role: 'context' });
       const beforeEdges = state.edge.slice();
       for (const ch of applied) {
         if (state.edge[ch.edge] === ch.value) continue;
@@ -1007,6 +1016,18 @@ const TECHNIQUE_NAMES: Record<WalkthroughLang, Record<string, string>> = {
     'fence-deadend': '栅栏三墙死胡同排除',
     'shape-bank-geom': '形状池几何共性定界',
     'mismatch-count': '异形小块清点',
+    'mismatch-partition': '不同形状的面积组合',
+    'mismatch-cover': '异形覆盖',
+    'match-cover': '同形覆盖',
+    'match-twins': '两块全等区域',
+    'region-options': '连通轮廓',
+    'owner-quota': '归属与配额',
+    'both-ways': '两种假设的共同结论',
+    'match-cases': '同形面积分类',
+    'region-cases': '逐个封闭候选区域',
+    'junction-cases': '交点分类',
+    'difference-path': '差值路径',
+    'difference-reach': '差值与可达面积',
     'mingle-merge': '相异接触反推合并',
     bricky: '三面墙定唯一出口',
     'bricky-size-sep': '砖墙奇偶与同色分离',
@@ -1053,6 +1074,18 @@ const TECHNIQUE_NAMES: Record<WalkthroughLang, Record<string, string>> = {
     'fence-deadend': 'Fence Dead-End Exclusion',
     'shape-bank-geom': 'Shape-Bank Common Geometry',
     'mismatch-count': 'Small-Shape Inventory',
+    'mismatch-partition': 'Distinct Shape Areas',
+    'mismatch-cover': 'Distinct Shape Coverage',
+    'match-cover': 'Congruent Coverage',
+    'match-twins': 'Congruent Halves',
+    'region-options': 'Connected outlines',
+    'owner-quota': 'Owner budgets',
+    'both-ways': 'Both choices agree',
+    'match-cases': 'Common area cases',
+    'region-cases': 'Compare complete regions',
+    'junction-cases': 'Junction patterns',
+    'difference-path': 'Difference Paths',
+    'difference-reach': 'Reachable Areas',
     'mingle-merge': 'Mingle Forced Merge',
     bricky: 'Bricky Three-Wall Exit',
     'bricky-size-sep': 'Bricky Diagonal Parity',
@@ -1099,6 +1132,18 @@ const TECHNIQUE_NAMES: Record<WalkthroughLang, Record<string, string>> = {
     'fence-deadend': '삼면 막힌 울타리 배제',
     'shape-bank-geom': '도형 창고 공통 기하 제한',
     'mismatch-count': '작은 모양 재고 소진',
+    'mismatch-partition': '서로 다른 모양의 넓이',
+    'mismatch-cover': '서로 다른 모양 배치',
+    'match-cover': '같은 모양 배치',
+    'match-twins': '합동인 두 구역',
+    'region-options': '연결된 윤곽',
+    'owner-quota': '주인별 한도',
+    'both-ways': '두 경우의 공통 결론',
+    'match-cases': '공통 넓이 비교',
+    'region-cases': '구역 후보 비교',
+    'junction-cases': '꼭짓점 배치 비교',
+    'difference-path': '넓이 차이 경로',
+    'difference-reach': '넓이 차이와 도달 범위',
     'mingle-merge': '같은 모양 회피 합치기',
     bricky: '네 갈래 벽 방지 출구',
     'bricky-size-sep': '벽돌 대각선 넓이 연결',
@@ -1148,6 +1193,18 @@ const TECHNIQUE_REASONS: Record<WalkthroughLang, Record<string, string>> = {
     'fence-deadend': '两枚三面封闭的格只能作为末梢死胡同各自连接更大区域，绝不能直接对连成 2 格封闭区。',
     'shape-bank-geom': '结合整个形状池的共有几何上限（禁止 2×2 或最大直段长度），此处必须设为边界。',
     'mismatch-count': '较小形状（如 1 格或 2 格）的配额已用尽或无合法新组合，禁止该区域就此封闭。',
+    'mismatch-partition': '剩余的不同形状无法凑出这块空地的面积，因此整块必须连在一起。',
+    'mismatch-cover': '排除会让其他格子无形可放或迫使形状重复的摆法。剩下的摆法在这条边上一致。',
+    'match-cover': '每个格子都要由同一形状的副本覆盖。排除会挡住其他副本的摆法后，这条边就确定了。',
+    'match-twins': '旋转或翻转其中一块，使它与另一块重合。所有符合已知边界的对应方式对这条边的判断都相同。',
+    'region-options': '列出包含起始块的全部可行连通区域。所有轮廓在此边都一致。',
+    'owner-quota': '先把只能归属某个符号的格子计入其面积和方向配额，再比较两侧可选的符号。',
+    'both-ways': '把同一条待定边分别设为墙和连接。两种假设都推出这里的同一个结果。',
+    'match-cases': '逐一检验能整除总格数的候选面积。所有未矛盾的情形都推出此边。',
+    'region-cases': '分别封闭每个候选轮廓，推演周围的限制。所有可行情形的共同结果可以确定。',
+    'junction-cases': '检查一个或两个相邻交点的全部边界组合。排除矛盾后，其余组合在此边上一致。',
+    'difference-path': '沿差值线索逐个加减。所有路径都必须得到相同的面积差，而零不在其中，所以两端必须分开。',
+    'difference-reach': '对每个可行的面积，只数能取该面积且连通的格子。每种情况都必须经过这条边。',
     'mingle-merge': '相邻两个局部区域若在此处隔开则会形成同形接触，违反相异规则，因此必须合并。',
     bricky: '砖墙规则禁止任一格点四面皆为边界：已有 3 条墙汇聚于此顶点，第 4 条边必须打通。',
     'bricky-size-sep': '结合砖墙与差色规则，当同点斜对格满足面积或边界约束时，必须斜向或侧向连通。',
@@ -1194,6 +1251,18 @@ const TECHNIQUE_REASONS: Record<WalkthroughLang, Record<string, string>> = {
     'fence-deadend': 'Two 3-walled dead-end cells cannot join directly into an isolated 2-cell cap without breaking connectivity.',
     'shape-bank-geom': 'No allowed shape in the bank permits a 2×2 block or straight run exceeding this span, forcing a border.',
     'mismatch-count': 'Smaller polyomino shapes are exhausted under Mismatch, so this component cannot seal off prematurely.',
+    'mismatch-partition': 'No two or more unused shapes can fill this pocket exactly. Keep it in one piece.',
+    'mismatch-cover': 'Discard placements that leave a cell uncovered or force a repeated shape. The remaining placements agree on this edge.',
+    'match-cover': 'Every cell needs a copy of the same shape. Remove placements that block another copy to settle this edge.',
+    'match-twins': 'Slide, turn or reflect one half onto the other. Every pairing consistent with the known edges gives the same result here.',
+    'region-options': 'Grow every connected outline that fits the clues. All surviving outlines agree on this edge.',
+    'owner-quota': 'Count cells already reserved for each symbol against its area and compass limits. Compare the possible owners on either side.',
+    'both-ways': 'Try a wall and a join at the same undecided edge. Both choices force this result elsewhere.',
+    'match-cases': 'Try each allowed common area that divides the board. Every surviving size forces this edge.',
+    'region-cases': 'Seal each candidate outline in turn and follow its effects on nearby clues. Keep only conclusions shared by all surviving cases.',
+    'junction-cases': 'Test all border patterns around one or two neighboring junctions. Every pattern that avoids contradiction gives this result.',
+    'difference-path': 'Add or subtract each marked difference along the paths between these cells. The paths cannot agree on zero, so the cells must be separate.',
+    'difference-reach': 'For each possible area, count connected cells that allow that size. Every feasible size needs the cells across this edge.',
     'mingle-merge': 'Leaving a border here would force two identical shapes to touch; Mingle requires merging them.',
     bricky: 'Bricky forbids four walls meeting at one vertex. With three walls present, the fourth edge must join.',
     'bricky-size-sep': 'Combining Bricky with Size Separation forces diagonally linked regions to connect safely.',
@@ -1240,6 +1309,18 @@ const TECHNIQUE_REASONS: Record<WalkthroughLang, Record<string, string>> = {
     'fence-deadend': '삼면이 막힌 두 칸을 서로 이으면 고립된 2칸 막다른 구역이 되므로 이어질 수 없습니다.',
     'shape-bank-geom': '도형 창고 전체가 공유하는 2×2 금지 또는 최대 직선 길이 제한에 따라 이 변이 경계선으로 확정됩니다.',
     'mismatch-count': '작은 모양들이 이미 쓰였기 때문에 이 구역은 더 작은 모양으로 닫을 수 없습니다.',
+    'mismatch-partition': '남은 서로 다른 모양 둘 이상으로 이 공간을 채울 수 없어 한 구역으로 이어요.',
+    'mismatch-cover': '다른 칸을 덮지 못하거나 모양이 겹치는 배치를 제외하면 이 변이 정해집니다.',
+    'match-cover': '모든 칸을 같은 모양으로 덮어야 합니다. 다른 조각을 막는 배치를 빼면 이 변이 정해집니다.',
+    'match-twins': '두 구역을 옮기거나 돌리거나 뒤집어 맞춰 보세요. 기존 경계와 맞는 모든 대응에서 이 변이 같습니다.',
+    'region-options': '단서에 맞는 모든 연결된 윤곽에서 이 변의 상태가 같습니다.',
+    'owner-quota': '각 기호에 속해야 하는 칸을 넓이와 나침반 한도에 반영한 뒤 양쪽의 가능한 주인을 비교합니다.',
+    'both-ways': '한 변을 막거나 이어 보아도 두 경우 모두 이 변의 결론이 같습니다.',
+    'match-cases': '전체 넓이의 약수인 후보를 각각 적용하면 남은 모든 경우에서 이 변이 정해집니다.',
+    'region-cases': '각 윤곽을 닫고 주변 단서를 적용해 남은 모든 경우에 공통인 결론을 사용합니다.',
+    'junction-cases': '인접한 꼭짓점 한두 곳의 경계 배치를 모두 비교합니다. 모순이 없는 모든 경우에서 결과가 같습니다.',
+    'difference-path': '경로를 따라 넓이 차이를 더하거나 빼도 모든 경로에서 차이가 0이 될 수 없으므로 두 칸을 나눕니다.',
+    'difference-reach': '가능한 넓이마다 그 넓이를 허용하는 연결된 칸을 세어 보면 모두 이 변 너머의 칸이 필요합니다.',
     'mingle-merge': '여기를 막으면 같은 모양 두 구역이 맞닿아 규칙에 어긋나므로 합쳐야 합니다.',
     bricky: '한 꼭짓점에 경계선 넷이 모일 수 없으므로 이미 벽 세 개가 모인 남은 변은 이어집니다.',
     'bricky-size-sep': '벽돌 규칙과 차이화 규칙이 결합해 대각선 칸들의 연결 여부가 정해집니다.',
