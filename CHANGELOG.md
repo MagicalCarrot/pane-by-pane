@@ -1,19 +1,21 @@
 # Changelog
 
-## Unreleased — Walkthrough and logical solver (since f065a6a)
+## v1.4.0 (since commit `05e8e93`)
 
-### Fixed
+### Walkthrough, playback, and 90%+ rule-group logical solver (since `f065a6a`)
+
+#### Fixed
 
 - Opening a walkthrough freezes the timer before the first calculation. Closing it resumes an unfinished puzzle and leaves a completed puzzle stopped. Rewinding marks later steps as upcoming. An incomplete trace ends with an explicit notice.
 - Contradiction chains distinguish the assumed edge from the failing clue. In #0618, joining R7C2 to R7C3 connects R7C3 and R6C2. The two sides facing them at R6C3 must agree, but every fence rotation requires exactly one of those sides to be a wall. The walkthrough highlights both sides.
 
-### Added and changed
+#### Added and changed
 
 - Match walkthroughs start with the playable area, list its divisors and explain exclusions from the clues. #0254 illustrates 20 cells with area 4. #0960 shows how two Rose symbols divide 92 cells into two pieces of 46, then follows the coordinate mapping between pieces. Shape overlaps and congruent halves show one target edge per explanation. Unresolved areas stay visible as candidates.
 - Added linked edge implications (`edge-links`), forced Watchtower paths (`tower-path`), comparison of connected fragments across a cut (`strip-support`) and combinations of compatible outlines (`cover-table`). The tables only use complete comparisons. Added technique weights, guide links and English, Simplified Chinese and Korean walkthrough text.
 - Strengthened two-region constraints, Gemini area bounds and Match template checks. Rose uses cycle membership to skip impossible two-edge cuts and checks remaining candidates for bridges. The walkthrough reuses nearby deductions from the same proven mapping.
 
-### Verification
+#### Verification
 
 Ran `node scripts/benchmark-solver.ts` on all 1,229 official Betaller puzzles in both modes. Each puzzle kept the 2.5-second limit and the existing search depth. The benchmark checks answers against the rules and reference partitions after solving. Rule groups overlap.
 
@@ -59,9 +61,9 @@ The separate synthetic fixed-orientation Palisade sample (`--fixed-fences`) solv
 
 All 205 automated tests passed, including regression cases for the fence explanation, Match reasoning in three languages and exhaustive small-board comparisons in eight sweep directions. Typechecking, production builds and isolated Electron checks passed. The desktop checks verified rewind labels, timer behavior and preservation of player progress.
 
-## Unreleased — Cross-rule solver improvements
+### Cross-rule solver improvements & Settings attribution
 
-### Added
+#### Added
 
 - **Settings** shows the fork maintainer alongside the original author, with separate GitHub profile and repository links for each.
 - **Connected outlines** (`region-options`) grow a region one joined block at a time. Area, wall, shape and Compass constraints prune candidates. Only complete lists can narrow the area or force common edges.
@@ -70,11 +72,11 @@ All 205 automated tests passed, including regression cases for the fence explana
 - **Shared consequences** (`both-ways`) keep edges forced by both a join and a wall. When simpler deductions stall, `region-cases`, `match-cases` and `junction-cases` compare complete lists of outlines, common areas or edge patterns at one or two adjacent junctions. Each case uses direct propagation with no nested split. Incomplete comparisons produce no marks.
 - **Walkthroughs** include technique weights, tiers, guide links and explanations in English, Chinese and Korean. The workspace guide `glimmith-deduction-skills.md` explains when and how to apply the deductions, with practice puzzles.
 
-### Solver and rating results
+#### Solver and rating results
 
 The official Betaller pack ran in both modes with the same 2.5-second deadline per puzzle, unchanged puzzle rules and unchanged search depth. Reference partitions were used only for verification. All 21 represented rule groups reached 80% in full logical mode. Groups overlap.
 
-| Metric | v1.4.0 | Cross-rule pass |
+| Metric | Earlier pass | Cross-rule pass |
 | --- | ---: | ---: |
 | Logical solves | 1020/1229 (83.0%) | **1127/1229 (91.7%)** |
 | Direct solves without lookahead or bifurcation | 428/1229 (34.8%) | **538/1229 (43.8%)** |
@@ -88,7 +90,7 @@ The official Betaller pack ran in both modes with the same 2.5-second deadline p
 
 The solver gained 108 logical solves and lost one to the deadline (`Zone3/5-inequality/0910`). Of the 102 puzzles still unsolved, 68 stalled before the deadline. Direct checks cost more time but solved 110 additional puzzles without hypothetical steps. The five-fold threshold experiment placed 1,077 ratings within one star on held-out folds. Rating thresholds stayed unchanged.
 
-| Rule | v1.4.0 logical | Cross-rule logical | Current timeouts |
+| Rule | Earlier pass logical | Cross-rule logical | Current timeouts |
 | --- | ---: | ---: | ---: |
 | `areaNumber` | 163/218 (74.8%) | 193/218 (88.5%) | 4 |
 | `boxy` | 51/65 (78.5%) | 57/65 (87.7%) | 3 |
@@ -112,16 +114,16 @@ The solver gained 108 logical solves and lost one to the deadline (`Zone3/5-ineq
 | `solitude` | 60/87 (69.0%) | 71/87 (81.6%) | 12 |
 | `watchtower` | 64/85 (75.3%) | 70/85 (82.4%) | 3 |
 
-### Verification and limitations
+#### Verification and limitations
 
 - All 202 tests passed, including five Android signing fixtures. Typechecking, the benchmark script checks and the production web build passed.
 - Exhaustive 3×2 checks test direct propagation on every subset of every valid completion for 18 clue combinations. Additional tests cover ambiguous boards, hypothetical limits and six walkthrough replays. Newly solved examples include Match 0372, Watchtower 0662, Gemini/Delta 1025 and Mingle 0276.
 - The pack has no fixed Palisade puzzles. A separate `node scripts/benchmark-solver.ts --fixed-fences` run replaced rotatable fences with fixed sides derived from reference partitions. These more constrained variants yielded 165/170 logical solves and 136/170 direct solves with one logical timeout and no errors. They are excluded from the official results.
 - Deadline-sensitive counts can vary with system load. Compass is one lost solve away from falling below 80%.
 
-## v1.4.0 (since commit `05e8e93`)
+### Earlier v1.4.0 pass — Match, Mismatch, Difference & difficulty calibration
 
-### Added
+#### Added
 
 - **Mismatch** now tracks how many distinct shapes of each area remain. It joins pockets that cannot split, prevents a region from closing in an already used shape, and reserves sets of three or four shapes for components that cannot merge. Placement checks eliminate choices that strand a cell or force a duplicate.
 - **Match** derives region area from Rose or Solitude counts and checks checkerboard balance in each pocket. It compares placements across the board, transfers features between large partial shapes, and tests rotations, translations and reflections for two congruent halves.
@@ -129,7 +131,7 @@ The solver gained 108 logical solves and lost one to the deadline (`Zone3/5-ineq
 - **Hints and walkthroughs** explain six new tier-3 techniques in English, Chinese and Korean, with links to the corresponding Solving Guide lessons. The more expensive checks run only when simpler rules stall. Work limits leave untested possibilities open.
 - **Benchmark tools** run from the repository root with the local Betaller pack. Use `node scripts/benchmark-solver.ts --json=results.json` with a new output filename, then `node scripts/calibrate-solver.ts results.json` for the five-fold comparison. The benchmark also accepts a rule name or `--direct-only`.
 
-### Solver and rating results
+#### Solver and rating results
 
 The same 1,229 puzzles ran on Node 24.21.0 with a 2.5-second deadline per puzzle per mode and unchanged search depth. The solver received no reference solutions. Completed partitions were verified against the rules and compared with the reference by edge. The v1.3.0 rerun solved 947 puzzles with 39 timeouts, compared with 946 and 40 in the release handoff.
 
@@ -173,11 +175,11 @@ Direct solves rose from 7 to 30 for Mismatch, 6 to 22 for Match, and 7 to 14 for
 | `solitude` | 57/87 (65.5%) | 60/87 (69.0%) | 11 |
 | `watchtower` | 61/85 (71.8%) | 64/85 (75.3%) | 3 |
 
-### Difficulty calibration
+#### Difficulty calibration
 
 With the new deductions and previous scoring, 1,045 puzzles were within one star. Five-fold validation stratified by official rating favored a one-time cost for global placement comparison, a Mismatch inventory cost and revised star thresholds. On the calibration run, 1,070/1,229 held-out predictions were within one star (87.1%). Exact matches fell, a tradeoff for better within-one-star accuracy. Scoring uses puzzle structure and deduction work only. The generator's early star cap includes the same costs.
 
-### Verification
+#### Verification
 
 - All 200 tests passed, including five Android signing fixtures run separately with Git Bash. TypeScript checks and the production web build passed.
 - Ten new tests cover placement support, shape reservations, large congruent regions, discrete domains, signed paths, reachability and cache isolation. The small-board test independently enumerates every valid partition and every subset of its edges on 3×2 boards across ten rule combinations.
